@@ -119,7 +119,7 @@ impl AgentExecutor {
         match self.engine.as_str() {
             "codex" => "c exec --json -m gpt-5.5 -c 'reasoning_effort=\"xhigh\"'".to_string(),
             "claude" => {
-                "cl -p --output-format stream-json --verbose --model claude-opus-4-8 --effort max"
+                "cl -p --output-format stream-json --verbose --model claude-opus-4-8 --effort xhigh"
                     .to_string()
             }
             other => other.to_string(),
