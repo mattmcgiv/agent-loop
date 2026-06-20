@@ -2,6 +2,8 @@
 name = "agent-loop"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
+description = "An autonomous, multi-agent development loop: a daemon that drives coding agents (codex/claude/deepseek) through an implement -> review -> fix pipeline in isolated git worktrees, with leases, fallback, and timeouts."
 
 [dependencies]
 anyhow = "1.0.102"
