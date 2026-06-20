@@ -1,0 +1,3 @@
+agent_engines = ["c", "cl", "ag"]
+container_engine = "container"
+check_cmd = "cargo fmt --check && cargo clippy --all-targets --all-features -- -D warnings && cargo test"

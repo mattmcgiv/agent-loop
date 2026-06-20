@@ -1,0 +1,6 @@
+/target
+# agent-loop runtime artifacts (the queued task definitions are tracked, the
+# generated runs/worktrees/results are not)
+/.agent-loop/runs/
+/.agent-loop/worktrees/
+/.agent-loop/queue/done.jsonl
