@@ -466,7 +466,7 @@ fn run_one_agent(
     (classification.status, classification.reason)
 }
 
-fn agent_cwd_for(run_dir: &Path, worktree_paths: &[PathBuf]) -> PathBuf {
+pub(crate) fn agent_cwd_for(run_dir: &Path, worktree_paths: &[PathBuf]) -> PathBuf {
     if worktree_paths.len() == 1 {
         worktree_paths[0].clone()
     } else {
@@ -474,7 +474,7 @@ fn agent_cwd_for(run_dir: &Path, worktree_paths: &[PathBuf]) -> PathBuf {
     }
 }
 
-fn compute_paths(
+pub(crate) fn compute_paths(
     workspace_dir: &Path,
     task: &Task,
     run_id: &str,
@@ -491,7 +491,7 @@ fn compute_paths(
     (run_dir, repo_worktrees, agent_cwd)
 }
 
-fn run_gate(
+pub(crate) fn run_gate(
     workspace: &Workspace,
     check_cmd: &str,
     worktrees: &[PathBuf],
