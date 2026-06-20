@@ -180,6 +180,43 @@ async fn implement_task(
             }
         }
 
+        // The agent exiting 0 is not enough: some agents exit 0 even after
+        // failing to start, and a green baseline gate would then mark an
+        // untouched task "done". Require real changes before trusting it.
+        let ws = workspace.clone();
+        let wts = worktrees.clone();
+        let changed = tokio::task::spawn_blocking(move || -> Result<bool> {
+            for wt in &wts {
+                if ws.has_agent_changes(wt)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })
+        .await;
+
+        match changed {
+            Ok(Ok(true)) => {}
+            Ok(Ok(false)) => {
+                warn!(
+                    "Agent {} produced no changes for task {}; treating attempt as failed",
+                    agent_name, task.id
+                );
+                continue;
+            }
+            Ok(Err(e)) => {
+                warn!("Change detection failed for task {}: {}", task.id, e);
+                continue;
+            }
+            Err(e) => {
+                warn!(
+                    "Change detection spawn_blocking failed for task {}: {}",
+                    task.id, e
+                );
+                continue;
+            }
+        }
+
         // Green gate: run the check command in every repo worktree; all must pass.
         let mut all_green = true;
         for worktree in &worktrees {

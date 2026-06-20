@@ -90,6 +90,29 @@ impl Workspace {
         Ok(())
     }
 
+    /// Whether the agent actually changed anything in the worktree. A green
+    /// gate alone is NOT proof of work: the baseline already compiles/tests
+    /// clean, so an agent that does nothing (or one that exits 0 after failing
+    /// to start) would otherwise be marked "done". We ignore the `dev/` helper
+    /// scripts we write ourselves.
+    pub fn has_agent_changes(&self, worktree: &Path) -> Result<bool> {
+        let output = Command::new("git")
+            .current_dir(worktree)
+            .args(["status", "--porcelain"])
+            .output()
+            .with_context(|| format!("Failed to run git status in {:?}", worktree))?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        for line in stdout.lines() {
+            // porcelain lines are "XY <path>"; drop the 2-char status + space.
+            let path = line.get(3..).unwrap_or("").trim().trim_matches('"');
+            if path.is_empty() || path == "dev/" || path.starts_with("dev/") {
+                continue;
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     pub fn run_check(&self, check_cmd: &str, target_dir: &Path) -> Result<(bool, Vec<String>)> {
         // Run check_cmd in the target dir.
         // Return (is_success, failed_files_or_reasons)
