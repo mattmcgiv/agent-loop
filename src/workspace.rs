@@ -102,15 +102,7 @@ impl Workspace {
             .output()
             .with_context(|| format!("Failed to run git status in {:?}", worktree))?;
         let stdout = String::from_utf8_lossy(&output.stdout);
-        for line in stdout.lines() {
-            // porcelain lines are "XY <path>"; drop the 2-char status + space.
-            let path = line.get(3..).unwrap_or("").trim().trim_matches('"');
-            if path.is_empty() || path == "dev/" || path.starts_with("dev/") {
-                continue;
-            }
-            return Ok(true);
-        }
-        Ok(false)
+        Ok(status_has_agent_changes(&stdout))
     }
 
     /// Run `check_cmd` in `target_dir`. Returns (is_success, failure_lines,
@@ -132,22 +124,7 @@ impl Workspace {
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
 
-        let mut fails = Vec::new();
-        // Catch the common failure markers across cargo test, rustc, and clippy.
-        for line in stdout.lines().chain(stderr.lines()) {
-            let lower = line.to_ascii_lowercase();
-            if lower.contains("fail")
-                || lower.contains("error[")
-                || lower.contains("error:")
-                || lower.starts_with("error")
-            {
-                fails.push(line.trim().to_string());
-            }
-        }
-
-        if !is_success && fails.is_empty() {
-            fails.push("NONTEST_BUILD_OR_LINT_ERROR".to_string());
-        }
+        let fails = check_failure_lines(&stdout, &stderr, is_success);
 
         let combined = format!(
             "$ {check_cmd}  (in {target_dir:?}, exit={})\n{stdout}{stderr}",
@@ -158,9 +135,51 @@ impl Workspace {
     }
 }
 
+fn status_has_agent_changes(stdout: &str) -> bool {
+    stdout.lines().any(|line| {
+        // porcelain lines are "XY <path>"; drop the 2-char status + space.
+        let path = line.get(3..).unwrap_or("").trim().trim_matches('"');
+        !(path.is_empty() || path == "dev/" || path.starts_with("dev/"))
+    })
+}
+
+fn check_failure_lines(stdout: &str, stderr: &str, is_success: bool) -> Vec<String> {
+    let mut fails = Vec::new();
+    // Catch the common failure markers across cargo test, rustc, and clippy.
+    for line in stdout.lines().chain(stderr.lines()) {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("fail")
+            || lower.contains("error[")
+            || lower.contains("error:")
+            || lower.starts_with("error")
+        {
+            fails.push(line.trim().to_string());
+        }
+    }
+
+    if !is_success && fails.is_empty() {
+        fails.push("NONTEST_BUILD_OR_LINT_ERROR".to_string());
+    }
+    fails
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_utils::temp_dir;
+
+    fn git_init(path: &Path) {
+        let output = Command::new("git")
+            .arg("init")
+            .current_dir(path)
+            .output()
+            .expect("run git init");
+        assert!(
+            output.status.success(),
+            "git init failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 
     #[test]
     fn sanitize_produces_valid_ref_components() {
@@ -180,5 +199,84 @@ mod tests {
                 "dot edge for {input:?}"
             );
         }
+    }
+
+    #[test]
+    fn status_change_detection_ignores_dev_helpers_only() {
+        assert!(!status_has_agent_changes(""));
+        assert!(!status_has_agent_changes("?? dev/check.sh\n M dev/up.sh\n"));
+        assert!(status_has_agent_changes("?? src/lib.rs\n"));
+        assert!(status_has_agent_changes(" M \"src/main.rs\"\n"));
+        assert!(status_has_agent_changes("?? devtools/readme.md\n"));
+    }
+
+    #[test]
+    fn failure_line_extraction_catches_common_markers() {
+        let fails = check_failure_lines(
+            "running\nfailures:\n",
+            "error[E0425]: missing\nwarning\n",
+            false,
+        );
+        assert_eq!(fails, vec!["failures:", "error[E0425]: missing"]);
+
+        assert_eq!(
+            check_failure_lines("all good", "", true),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            check_failure_lines("no useful marker", "", false),
+            vec!["NONTEST_BUILD_OR_LINT_ERROR"]
+        );
+    }
+
+    #[test]
+    fn run_check_reports_success_and_failure_context() {
+        let temp = temp_dir("agent-loop-workspace-check");
+        let workspace = Workspace::new(temp.path().to_path_buf());
+
+        let (green, fails, output) = workspace.run_check("printf ok", temp.path()).unwrap();
+        assert!(green);
+        assert!(fails.is_empty());
+        assert!(output.contains("$ printf ok"));
+        assert!(output.contains("exit=0"));
+
+        let (green, fails, output) = workspace
+            .run_check("printf 'error: nope\\n' >&2; exit 2", temp.path())
+            .unwrap();
+        assert!(!green);
+        assert_eq!(fails, vec!["error: nope"]);
+        assert!(output.contains("exit=2"));
+    }
+
+    #[test]
+    fn has_agent_changes_ignores_dev_directory() {
+        let _env_lock = crate::test_utils::env_lock();
+        let temp = temp_dir("agent-loop-workspace-status");
+        git_init(temp.path());
+        let workspace = Workspace::new(temp.path().to_path_buf());
+
+        std::fs::create_dir_all(temp.join("dev")).unwrap();
+        std::fs::write(temp.join("dev/check.sh"), "true\n").unwrap();
+        assert!(!workspace.has_agent_changes(temp.path()).unwrap());
+
+        std::fs::create_dir_all(temp.join("src")).unwrap();
+        std::fs::write(temp.join("src/main.rs"), "fn main() {}\n").unwrap();
+        assert!(workspace.has_agent_changes(temp.path()).unwrap());
+    }
+
+    #[test]
+    fn create_worktree_reports_unborn_head() {
+        let _env_lock = crate::test_utils::env_lock();
+        let temp = temp_dir("agent-loop-workspace-worktree");
+        let repo = temp.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git_init(&repo);
+        let workspace = Workspace::new(temp.path().to_path_buf());
+
+        let err = workspace
+            .create_worktree("repo", "agent-loop/test", &temp.join("wt"))
+            .unwrap_err();
+
+        assert!(err.to_string().contains("has no commits yet"));
     }
 }

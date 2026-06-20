@@ -84,3 +84,79 @@ pub struct Task {
     #[serde(default)]
     pub passes: usize,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_predicates_match_lifecycle_groups() {
+        for status in [STATUS_IMPLEMENTING, STATUS_REVIEWING, STATUS_FIXING] {
+            assert!(is_in_progress(status));
+            assert!(is_open(status));
+        }
+
+        for status in [STATUS_QUEUED, STATUS_NEEDS_REVIEW, STATUS_NEEDS_FIX] {
+            assert!(!is_in_progress(status));
+            assert!(is_open(status));
+        }
+
+        for status in [
+            STATUS_DONE,
+            STATUS_DONE_RED_BASELINE,
+            STATUS_FAILED,
+            STATUS_BLOCKED,
+            "unknown",
+        ] {
+            assert!(!is_in_progress(status));
+            assert!(!is_open(status));
+        }
+    }
+
+    #[test]
+    fn minimal_task_deserializes_with_scheduler_defaults() {
+        let task: Task =
+            serde_json::from_str(r#"{"id":"t1","prompt":"ship it","repos":[".","api"]}"#).unwrap();
+
+        assert_eq!(task.id, "t1");
+        assert_eq!(task.status, STATUS_QUEUED);
+        assert_eq!(task.repos, vec![".", "api"]);
+        assert_eq!(task.branches.len(), 0);
+        assert_eq!(task.passes, 0);
+        assert!(task.primary_agent.is_none());
+        assert!(task.failure.is_none());
+    }
+
+    #[test]
+    fn optional_empty_fields_are_skipped_when_serializing() {
+        let task = Task {
+            id: "t1".to_string(),
+            prompt: "ship it".to_string(),
+            repos: vec![".".to_string()],
+            status: STATUS_DONE.to_string(),
+            primary_agent: None,
+            review_agent: None,
+            batch_id: None,
+            lease_owner: None,
+            lease_until: None,
+            previous_status: None,
+            run_id: None,
+            branches: Vec::new(),
+            implementer: None,
+            reviewer: None,
+            baseline_check_green: None,
+            final_check_green: Some(true),
+            failure: None,
+            blocked_reason: None,
+            passes: 2,
+        };
+
+        let json = serde_json::to_string(&task).unwrap();
+
+        assert!(json.contains("\"final_check_green\":true"));
+        assert!(json.contains("\"passes\":2"));
+        assert!(!json.contains("primary_agent"));
+        assert!(!json.contains("branches"));
+        assert!(!json.contains("failure"));
+    }
+}

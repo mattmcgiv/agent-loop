@@ -51,3 +51,39 @@ impl Container {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_utils::temp_dir;
+
+    #[test]
+    fn write_wrappers_creates_executable_dev_scripts() {
+        let temp = temp_dir("agent-loop-container");
+        let container = Container::new("docker");
+
+        container.write_wrappers(temp.path(), "cargo test").unwrap();
+
+        let check = std::fs::read_to_string(temp.join("dev/check.sh")).unwrap();
+        let up = std::fs::read_to_string(temp.join("dev/up.sh")).unwrap();
+        let sh = std::fs::read_to_string(temp.join("dev/sh.sh")).unwrap();
+
+        assert_eq!(check, "#!/bin/sh\nset -e\ncargo test\n");
+        assert!(up.contains("docker run -d"));
+        assert!(up.contains("-v $(pwd):/app"));
+        assert!(sh.contains("docker exec -it $(cat .container_id) /bin/sh"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for name in ["check.sh", "up.sh", "sh.sh"] {
+                let mode = std::fs::metadata(temp.join(format!("dev/{name}")))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(mode, 0o755);
+            }
+        }
+    }
+}

@@ -126,19 +126,27 @@ impl AgentExecutor {
         }
     }
 
-    pub fn run(&self, prompt: &str, cwd: &Path, timeout: Option<Duration>) -> Result<AgentRun> {
-        info!("Running agent '{}' in {:?}", self.engine, cwd);
-
+    /// Build the shell command string from engine + prompt, handling single-
+    /// quote escaping and, for the `claude` engine, prepending `unset` of API
+    /// key env vars so the local subscription is used.
+    fn build_shell_command(&self, prompt: &str) -> String {
         let escaped = prompt.replace('\'', "'\\''");
         let mut shell_command = format!("{} '{}'", self.command(), escaped);
 
         // Claude must use the local Code subscription, not an API key: drop the
         // forcing env vars from the child AND unset them inside the login shell
         // (zsh startup re-exports them after the child env is set).
-        let strip_claude_env = self.engine == "claude";
-        if strip_claude_env {
+        if self.engine == "claude" {
             shell_command = format!("unset {}; {}", CLAUDE_API_ENV_KEYS.join(" "), shell_command);
         }
+        shell_command
+    }
+
+    pub fn run(&self, prompt: &str, cwd: &Path, timeout: Option<Duration>) -> Result<AgentRun> {
+        info!("Running agent '{}' in {:?}", self.engine, cwd);
+
+        let shell_command = self.build_shell_command(prompt);
+        let strip_claude_env = self.engine == "claude";
 
         // Use `script` for a pty only on macOS with a real terminal on stdin
         // (`script` calls tcgetattr on stdin and fails otherwise). The agents
@@ -422,6 +430,10 @@ mod tests {
     #[test]
     fn decide_stage_branches() {
         use AgentStatus::*;
+        assert!(UsageLimit.is_blocking());
+        assert!(Timeout.is_blocking());
+        assert!(!Ok.is_blocking());
+        assert!(!AgentFailed.is_blocking());
         assert_eq!(decide_stage(Ok, true, true), StageDecision::Ok);
         assert_eq!(
             decide_stage(UsageLimit, true, true),
@@ -431,6 +443,78 @@ mod tests {
         assert_eq!(decide_stage(UsageLimit, false, true), StageDecision::Block);
         assert_eq!(decide_stage(UsageLimit, true, false), StageDecision::Block);
         assert_eq!(decide_stage(AgentFailed, true, true), StageDecision::Fail);
+    }
+
+    #[test]
+    fn logical_engine_commands_are_mapped_to_headless_forms() {
+        assert!(
+            AgentExecutor::new("codex")
+                .command()
+                .contains("exec --json")
+        );
+        assert!(
+            AgentExecutor::new("claude")
+                .command()
+                .contains("stream-json")
+        );
+        assert_eq!(
+            AgentExecutor::new("sh -c 'true' --").command(),
+            "sh -c 'true' --"
+        );
+    }
+
+    #[test]
+    fn build_shell_command_escapes_prompt_and_prefixes_claude_api_unset() {
+        // Non-claude engine: just command + escaped prompt (no unset prefix).
+        let executor = AgentExecutor::new("echo");
+        assert_eq!(executor.build_shell_command("hello"), "echo 'hello'");
+        assert_eq!(executor.build_shell_command("it's"), "echo 'it'\\''s'");
+
+        // Claude engine: must prepend `unset` of API-key env vars.
+        let claude = AgentExecutor::new("claude");
+        let cmd = claude.build_shell_command("hello");
+        assert!(
+            cmd.starts_with("unset "),
+            "claude command should begin with unset, got: {cmd}"
+        );
+        for key in CLAUDE_API_ENV_KEYS {
+            assert!(
+                cmd.contains(*key),
+                "claude command should unset {key}, got: {cmd}"
+            );
+        }
+        assert!(
+            cmd.ends_with(" 'hello'"),
+            "claude command should end with the escaped prompt, got: {cmd}"
+        );
+        assert!(
+            cmd.contains("cl -p --output-format stream-json"),
+            "claude command should contain headless subcommand, got: {cmd}"
+        );
+    }
+
+    #[test]
+    fn json_event_iterator_strips_ansi_and_prefix_text() {
+        let output =
+            "\u{1b}[31mprefix {\"type\":\"error\",\"message\":\"quota\"}\u{1b}[0m\nnot json";
+        let events = iter_json_events(output);
+
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["type"], "error");
+        assert_eq!(clean_output_line("\u{1b}[32m ok \u{1b}[0m"), "ok");
+    }
+
+    #[test]
+    fn textual_usage_limits_are_blocking_for_claude_and_generic_agents() {
+        assert_eq!(
+            classify_agent_result("claude", &run("billing_error: payment required", Some(1)))
+                .status,
+            AgentStatus::UsageLimit
+        );
+        assert_eq!(
+            classify_agent_result("other", &run("too many requests", Some(1))).status,
+            AgentStatus::UsageLimit
+        );
     }
 
     #[test]

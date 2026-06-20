@@ -578,3 +578,315 @@ fn fix_prompt(ws: &str, task: &Task, review_log: &Path, check_cmd: &str) -> Stri
         body = task.prompt,
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::AgentLoopConfig;
+    use crate::queue::QueueStore;
+    use crate::state::{STATUS_DONE, STATUS_DONE_RED_BASELINE, STATUS_FAILED, STATUS_QUEUED};
+    use crate::test_utils::{
+        env_lock, prepend_path, queued_task, task, temp_dir, write_queue_tasks,
+    };
+
+    fn success_agent() -> String {
+        "sh -c 'printf changed >> agent-output.txt; printf \"{\\\"type\\\":\\\"item.completed\\\"}\\n\"' --"
+            .to_string()
+    }
+
+    fn usage_limited_agent() -> String {
+        "sh -c 'printf \"rate limit reached\"; exit 1' --".to_string()
+    }
+
+    fn failing_agent() -> String {
+        "sh -c 'printf boom; exit 2' --".to_string()
+    }
+
+    fn install_fake_git(temp: &crate::test_utils::TempDir) -> crate::test_utils::EnvVarGuard {
+        let bin = temp.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let git = bin.join("git");
+        std::fs::write(
+            &git,
+            r#"#!/bin/sh
+set -eu
+if [ "$1" = "rev-parse" ]; then
+  exit 0
+fi
+if [ "$1" = "worktree" ] && [ "$2" = "add" ]; then
+  mkdir -p "$5"
+  printf "baseline\n" > "$5/tracked.txt"
+  exit 0
+fi
+if [ "$1" = "status" ] && [ "$2" = "--porcelain" ]; then
+  if [ -f "agent-output.txt" ]; then
+    printf "?? agent-output.txt\n"
+  fi
+  if [ -f "src/main.rs" ]; then
+    printf "?? src/main.rs\n"
+  fi
+  exit 0
+fi
+if [ "$1" = "diff" ]; then
+  printf "diff --git a/tracked.txt b/tracked.txt\n"
+  exit 0
+fi
+printf "unexpected git args: %s\n" "$*" >&2
+exit 1
+"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&git).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&git, perms).unwrap();
+        }
+        prepend_path(&bin)
+    }
+
+    fn opts(deepseek_cmd: Option<String>) -> LoopOpts {
+        LoopOpts {
+            workers_per_agent: 1,
+            lease_seconds: 60,
+            poll: Duration::from_millis(1),
+            timeout: Some(Duration::from_secs(5)),
+            fallback_enabled: deepseek_cmd.is_some(),
+            deepseek_cmd,
+        }
+    }
+
+    #[test]
+    fn implement_loop_runs_fake_pipeline_to_done() {
+        let _env_lock = env_lock();
+        let temp = temp_dir("agent-loop-implement-full");
+        let _path_guard = install_fake_git(&temp);
+        std::fs::create_dir_all(temp.join("repo")).unwrap();
+
+        let mut queued = queued_task("task-full");
+        queued.prompt = "change the repo".to_string();
+        queued.repos = vec!["repo".to_string()];
+        write_queue_tasks(temp.path(), &[queued]).unwrap();
+        let store = QueueStore::new(temp.path()).unwrap();
+        let engine = success_agent();
+        let config = AgentLoopConfig {
+            agent_engines: vec![engine],
+            container_engine: "container".to_string(),
+            check_cmd: "test -f tracked.txt".to_string(),
+            deepseek_cmd: None,
+        };
+
+        run_implement_loop(&config, &store, 1, opts(None), temp.path()).unwrap();
+
+        let done = store.load_done().unwrap();
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].id, "task-full");
+        assert_eq!(done[0].status, STATUS_DONE);
+        assert_eq!(done[0].baseline_check_green, Some(true));
+        assert_eq!(done[0].final_check_green, Some(true));
+        assert!(done[0].implementer.is_some());
+        assert!(done[0].reviewer.is_some());
+        assert!(store.load_tasks().unwrap().is_empty());
+
+        let run_id = done[0].run_id.as_deref().unwrap();
+        let run_dir = temp.join(format!(".agent-loop/runs/{run_id}"));
+        assert!(run_dir.join("00-baseline-check.log").exists());
+        assert!(run_dir.join("02-implement-check.log").exists());
+        assert!(run_dir.join("05-final-check.log").exists());
+        assert!(run_dir.join("diff-after-implement-repo.patch").exists());
+        assert!(run_dir.join("repo/dev/check.sh").exists());
+    }
+
+    #[test]
+    fn stage_fallback_block_and_fail_decisions_are_applied() {
+        let temp = temp_dir("agent-loop-implement-fallback");
+        let prompt = "do work";
+        let fallback_opts = opts(Some(success_agent()));
+
+        match run_stage_with_fallback(
+            &usage_limited_agent(),
+            &fallback_opts,
+            prompt,
+            temp.path(),
+            temp.path(),
+            "01",
+            "implement",
+        ) {
+            StageResult::Ok { label } => assert_eq!(label, "deepseek"),
+            _ => panic!("usage-limited primary should fall back successfully"),
+        }
+        assert!(temp.join("01-deepseek-implement-fallback.log").exists());
+
+        let blocked_opts = LoopOpts {
+            fallback_enabled: false,
+            deepseek_cmd: None,
+            ..fallback_opts.clone()
+        };
+        match run_stage_with_fallback(
+            &usage_limited_agent(),
+            &blocked_opts,
+            prompt,
+            temp.path(),
+            temp.path(),
+            "02",
+            "review",
+        ) {
+            StageResult::Block { reason } => assert!(reason.contains("usage-limit")),
+            _ => panic!("usage-limited primary without fallback should block"),
+        }
+
+        match run_stage_with_fallback(
+            &failing_agent(),
+            &blocked_opts,
+            prompt,
+            temp.path(),
+            temp.path(),
+            "03",
+            "fix",
+        ) {
+            StageResult::Fail { reason } => assert!(reason.contains("exited with code")),
+            _ => panic!("ordinary nonzero exit should fail"),
+        }
+    }
+
+    #[test]
+    fn run_one_agent_maps_spawn_error_to_agent_failed() {
+        let temp = temp_dir("agent-loop-implement-spawn");
+        let missing = temp.join("missing");
+
+        let (status, reason) = run_one_agent(
+            &success_agent(),
+            "fake",
+            "prompt",
+            &missing,
+            temp.path(),
+            "missing.log",
+            Some(Duration::from_secs(1)),
+        );
+
+        assert_eq!(status, AgentStatus::AgentFailed);
+        assert!(reason.contains("failed to start"));
+    }
+
+    #[test]
+    fn path_and_prompt_helpers_cover_single_and_multi_repo_tasks() {
+        let temp = temp_dir("agent-loop-implement-paths");
+        let mut single = task("single", STATUS_QUEUED);
+        single.repos = vec![".".to_string()];
+        single.prompt = "implement the thing".to_string();
+        let (run_dir, repos, cwd) = compute_paths(temp.path(), &single, "run-1");
+        assert_eq!(run_dir, temp.join(".agent-loop/runs/run-1"));
+        assert_eq!(repos, vec![("root".to_string(), run_dir.join("root"))]);
+        assert_eq!(cwd, run_dir.join("root"));
+
+        let mut multi = single.clone();
+        multi.repos = vec!["services/api".to_string(), "web ui".to_string()];
+        let (run_dir, repos, cwd) = compute_paths(temp.path(), &multi, "run-2");
+        assert_eq!(cwd, run_dir);
+        assert_eq!(repos[0].0, "services-api");
+        assert_eq!(repos[1].0, "web-ui");
+
+        let implementation = implementation_prompt("/tmp/ws", &single, "codex", "cargo test");
+        assert!(implementation.contains("Task ID: single"));
+        assert!(implementation.contains("Do NOT git commit"));
+        assert!(implementation.contains("Follow TDD"));
+        assert!(implementation.contains("cargo test"));
+
+        let review = review_prompt("/tmp/ws", &single);
+        assert!(review.contains("Review only"));
+        assert!(review.contains("FINDINGS: 0"));
+
+        let fix = fix_prompt("/tmp/ws", &single, Path::new("review.log"), "cargo test");
+        assert!(fix.contains("Review log"));
+        assert!(fix.contains("no git commit/merge/push"));
+    }
+
+    #[test]
+    fn run_gate_aggregates_multiple_worktrees_and_writes_log() {
+        let temp = temp_dir("agent-loop-implement-gate");
+        let pass = temp.join("pass");
+        let fail = temp.join("fail");
+        let logs = temp.join("logs");
+        std::fs::create_dir_all(&pass).unwrap();
+        std::fs::create_dir_all(&fail).unwrap();
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::write(pass.join("ok"), "").unwrap();
+        let workspace = Workspace::new(temp.path().to_path_buf());
+
+        let (green, fails) = run_gate(
+            &workspace,
+            "test -f ok",
+            &[pass.clone(), fail.clone()],
+            &logs,
+            "gate.log",
+        )
+        .unwrap();
+
+        assert!(!green);
+        assert_eq!(fails, vec!["NONTEST_BUILD_OR_LINT_ERROR"]);
+        let log = std::fs::read_to_string(logs.join("gate.log")).unwrap();
+        assert!(log.contains(&format!("in {pass:?}")));
+        assert!(log.contains(&format!("in {fail:?}")));
+    }
+
+    #[test]
+    fn fix_stage_completes_red_baseline_and_fails_green_baseline() {
+        let _env_lock = env_lock();
+        let temp = temp_dir("agent-loop-implement-fix");
+        let store = QueueStore::new(temp.path()).unwrap();
+        let workspace = Workspace::new(temp.path().to_path_buf());
+        let mut red_task = task("red", STATUS_FIXING);
+        red_task.run_id = Some("run-red".to_string());
+        red_task.repos = vec!["repo".to_string()];
+        red_task.reviewer = Some("reviewer".to_string());
+        red_task.baseline_check_green = Some(false);
+        let mut green_task = red_task.clone();
+        green_task.id = "green".to_string();
+        green_task.run_id = Some("run-green".to_string());
+        green_task.baseline_check_green = Some(true);
+        write_queue_tasks(temp.path(), &[red_task.clone(), green_task.clone()]).unwrap();
+        for run in ["run-red", "run-green"] {
+            std::fs::create_dir_all(temp.join(format!(".agent-loop/runs/{run}/repo"))).unwrap();
+        }
+        let opts = opts(None);
+
+        run_fix_stage(
+            &store,
+            &success_agent(),
+            &red_task,
+            &workspace,
+            "test -f missing",
+            &opts,
+            temp.path(),
+        )
+        .unwrap();
+        run_fix_stage(
+            &store,
+            &success_agent(),
+            &green_task,
+            &workspace,
+            "test -f missing",
+            &opts,
+            temp.path(),
+        )
+        .unwrap();
+
+        let done = store.load_done().unwrap();
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].id, "red");
+        assert_eq!(done[0].status, STATUS_DONE_RED_BASELINE);
+        assert_eq!(done[0].final_check_green, Some(false));
+
+        let tasks = store.load_tasks().unwrap();
+        let failed = tasks.iter().find(|t| t.id == "green").unwrap();
+        assert_eq!(failed.status, STATUS_FAILED);
+        assert!(
+            failed
+                .failure
+                .as_deref()
+                .unwrap()
+                .contains("final check failed")
+        );
+    }
+}
