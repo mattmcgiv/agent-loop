@@ -1,4 +1,4 @@
-use crate::agents::AgentExecutor;
+use crate::agents::{AgentExecutor, AgentStatus, classify_agent_result};
 use crate::config::AgentLoopConfig;
 use crate::container::Container;
 use crate::state::{StateManager, Task};
@@ -168,16 +168,39 @@ async fn implement_task(
         let agent_res =
             tokio::task::spawn_blocking(move || agent.run(&prompt_clone, &agent_cwd_clone)).await;
 
-        match agent_res {
-            Ok(Ok(())) => {}
+        let run = match agent_res {
+            Ok(Ok(run)) => run,
             Ok(Err(e)) => {
-                warn!("Agent {} failed for task {}: {}", agent_name, task.id, e);
+                warn!(
+                    "Agent {} failed to start for task {}: {}",
+                    agent_name, task.id, e
+                );
                 continue;
             }
             Err(e) => {
                 warn!("spawn_blocking failed for task {}: {}", task.id, e);
                 continue;
             }
+        };
+
+        // Persist the transcript and classify from the output, not the exit code
+        // alone: agents can print an auth/usage error (or a codex turn.failed
+        // event) and still exit 0.
+        let log_path = run_dir.join(format!(
+            "{:02}-{}-implement.log",
+            attempt + 1,
+            Workspace::sanitize_repo(&agent_name)
+        ));
+        if let Err(e) = std::fs::write(&log_path, &run.output) {
+            warn!("Failed to write agent log {:?}: {}", log_path, e);
+        }
+        let classification = classify_agent_result(&agent_name, &run);
+        if classification.status != AgentStatus::Ok {
+            warn!(
+                "Agent {} not OK for task {} ({}); see {:?}",
+                agent_name, task.id, classification.reason, log_path
+            );
+            continue;
         }
 
         // The agent exiting 0 is not enough: some agents exit 0 even after

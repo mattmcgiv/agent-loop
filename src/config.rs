@@ -14,7 +14,8 @@ pub struct AgentLoopConfig {
 }
 
 fn default_agent_engines() -> Vec<String> {
-    vec!["c".to_string(), "cl".to_string(), "ag".to_string()]
+    // Logical engine names mapped to non-interactive commands in agents.rs.
+    vec!["codex".to_string(), "claude".to_string()]
 }
 
 fn default_container_engine() -> String {
