@@ -67,6 +67,14 @@ pub(crate) fn queued_task(id: &str) -> Task {
 }
 
 pub(crate) fn write_queue_tasks(workspace_dir: &Path, tasks: &[Task]) -> Result<()> {
+    write_queue_file(workspace_dir, "tasks.jsonl", tasks)
+}
+
+pub(crate) fn write_done_tasks(workspace_dir: &Path, tasks: &[Task]) -> Result<()> {
+    write_queue_file(workspace_dir, "done.jsonl", tasks)
+}
+
+fn write_queue_file(workspace_dir: &Path, name: &str, tasks: &[Task]) -> Result<()> {
     let queue_dir = workspace_dir.join(".agent-loop").join("queue");
     std::fs::create_dir_all(&queue_dir)?;
     let mut body = String::new();
@@ -74,7 +82,7 @@ pub(crate) fn write_queue_tasks(workspace_dir: &Path, tasks: &[Task]) -> Result<
         body.push_str(&serde_json::to_string(task)?);
         body.push('\n');
     }
-    std::fs::write(queue_dir.join("tasks.jsonl"), body)?;
+    std::fs::write(queue_dir.join(name), body)?;
     Ok(())
 }
 
