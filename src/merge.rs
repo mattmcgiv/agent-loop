@@ -1,12 +1,12 @@
 use crate::config::AgentLoopConfig;
-use crate::state::StateManager;
+use crate::queue::QueueStore;
 use anyhow::Result;
 use std::path::Path;
 use tracing::info;
 
 pub async fn run_merge_loop(
     _config: &AgentLoopConfig,
-    _state_manager: &mut StateManager,
+    _store: &QueueStore,
     workers: usize,
     _workspace_dir: &Path,
 ) -> Result<()> {

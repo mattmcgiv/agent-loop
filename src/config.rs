@@ -11,11 +11,23 @@ pub struct AgentLoopConfig {
     pub container_engine: String,
     #[serde(default = "default_check_cmd")]
     pub check_cmd: String,
+    /// Command for the deepseek fallback used when a primary agent is blocked by
+    /// a usage limit / timeout. None disables the fallback by config.
+    #[serde(default = "default_deepseek_cmd")]
+    pub deepseek_cmd: Option<String>,
 }
 
 fn default_agent_engines() -> Vec<String> {
     // Logical engine names mapped to non-interactive commands in agents.rs.
     vec!["codex".to_string(), "claude".to_string()]
+}
+
+fn default_deepseek_cmd() -> Option<String> {
+    Some(
+        "pi --provider deepseek --model deepseek-v4-pro --thinking xhigh --mode json \
+         --no-session --no-extensions --no-skills --no-prompt-templates --no-themes -p"
+            .to_string(),
+    )
 }
 
 fn default_container_engine() -> String {
@@ -41,6 +53,7 @@ impl AgentLoopConfig {
                 agent_engines: default_agent_engines(),
                 container_engine: default_container_engine(),
                 check_cmd: default_check_cmd(),
+                deepseek_cmd: default_deepseek_cmd(),
             })
         }
     }

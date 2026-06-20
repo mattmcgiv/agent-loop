@@ -1,10 +1,12 @@
 use anyhow::{Context, Result};
 use regex::Regex;
 use serde_json::Value;
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Read};
+use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 use tracing::info;
 
 // Env vars that force Claude onto an external API key. We strip them so the
@@ -46,6 +48,15 @@ pub enum AgentStatus {
     Ok,
     AgentFailed,
     UsageLimit,
+    Timeout,
+}
+
+impl AgentStatus {
+    /// Blocking results are external limits (not the code's fault) and are what
+    /// trigger a fallback to a different provider.
+    pub fn is_blocking(self) -> bool {
+        matches!(self, AgentStatus::UsageLimit | AgentStatus::Timeout)
+    }
 }
 
 pub struct Classification {
@@ -53,10 +64,39 @@ pub struct Classification {
     pub reason: String,
 }
 
-/// Captured result of an agent invocation: combined output + exit code.
+/// What a stage should do given the primary agent's classification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StageDecision {
+    Ok,
+    Fallback,
+    Block,
+    Fail,
+}
+
+/// Decide a stage's fate: success, try the deepseek fallback, park as blocked,
+/// or fail. Mirrors the Python loop's run_agent_stage branching.
+pub fn decide_stage(
+    primary: AgentStatus,
+    fallback_enabled: bool,
+    has_deepseek: bool,
+) -> StageDecision {
+    if primary == AgentStatus::Ok {
+        return StageDecision::Ok;
+    }
+    if primary.is_blocking() {
+        if fallback_enabled && has_deepseek {
+            return StageDecision::Fallback;
+        }
+        return StageDecision::Block;
+    }
+    StageDecision::Fail
+}
+
+/// Captured result of an agent invocation: combined output, exit code, timeout.
 pub struct AgentRun {
     pub output: String,
     pub code: Option<i32>,
+    pub timed_out: bool,
 }
 
 pub struct AgentExecutor {
@@ -74,7 +114,7 @@ impl AgentExecutor {
     /// aliases (`c` = `codex --yolo`, `agy`) are interactive TUIs that require a
     /// TTY and emit no machine-readable output, so unattended orchestration uses
     /// the headless subcommands that stream JSON events. Unknown engine strings
-    /// are passed through verbatim (useful for tests/custom tools).
+    /// (e.g. the deepseek command, or test stubs) are passed through verbatim.
     fn command(&self) -> String {
         match self.engine.as_str() {
             "codex" => "c exec --json -m gpt-5.5 -c 'reasoning_effort=\"xhigh\"'".to_string(),
@@ -86,7 +126,7 @@ impl AgentExecutor {
         }
     }
 
-    pub fn run(&self, prompt: &str, cwd: &Path) -> Result<AgentRun> {
+    pub fn run(&self, prompt: &str, cwd: &Path, timeout: Option<Duration>) -> Result<AgentRun> {
         info!("Running agent '{}' in {:?}", self.engine, cwd);
 
         let escaped = prompt.replace('\'', "'\\''");
@@ -121,25 +161,86 @@ impl AgentExecutor {
             }
         }
 
-        let output = cmd
-            .current_dir(cwd)
-            .output()
-            .with_context(|| format!("Failed to execute agent engine: {}", self.engine))?;
+        cmd.current_dir(cwd)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
 
-        // The JSON event stream goes to stdout; merge stderr so the classifier
-        // also sees diagnostics (mirrors stderr=STDOUT in the original loop).
-        let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        if !stderr.is_empty() {
-            combined.push('\n');
-            combined.push_str(&stderr);
+        // Put the child in its own session/process group so a timeout can kill
+        // the whole tree (shell + agent + its children), not just the shell.
+        unsafe {
+            cmd.pre_exec(|| {
+                // New session => new process group with pgid == child pid.
+                libc::setsid();
+                Ok(())
+            });
         }
 
-        Ok(AgentRun {
-            output: combined,
-            code: output.status.code(),
-        })
+        spawn_and_wait(cmd, timeout, &self.engine)
     }
+}
+
+/// Spawn the command, drain its pipes, and wait — killing the whole process
+/// group if `timeout` elapses (SIGTERM, then SIGKILL after a 5s grace).
+fn spawn_and_wait(mut cmd: Command, timeout: Option<Duration>, engine: &str) -> Result<AgentRun> {
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("Failed to execute agent engine: {engine}"))?;
+    let pid = child.id() as i32;
+
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let mut stderr = child.stderr.take().expect("piped stderr");
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr.read_to_end(&mut buf);
+        buf
+    });
+
+    let start = Instant::now();
+    let mut timed_out = false;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if let Some(limit) = timeout
+            && start.elapsed() >= limit
+        {
+            // SIGTERM the group, grace, then SIGKILL.
+            unsafe { libc::kill(-pid, libc::SIGTERM) };
+            let grace = Instant::now();
+            while grace.elapsed() < Duration::from_secs(5) {
+                if child.try_wait()?.is_some() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            if child.try_wait()?.is_none() {
+                unsafe { libc::kill(-pid, libc::SIGKILL) };
+            }
+            timed_out = true;
+            break child.wait()?;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+
+    let out = out_handle.join().unwrap_or_default();
+    let err = err_handle.join().unwrap_or_default();
+    let mut combined = String::from_utf8_lossy(&out).into_owned();
+    let stderr_text = String::from_utf8_lossy(&err);
+    if !stderr_text.is_empty() {
+        combined.push('\n');
+        combined.push_str(&stderr_text);
+    }
+
+    Ok(AgentRun {
+        output: combined,
+        code: status.code(),
+        timed_out,
+    })
 }
 
 fn clean_output_line(line: &str) -> String {
@@ -153,7 +254,6 @@ fn iter_json_events(output: &str) -> Vec<Value> {
         if cleaned.is_empty() {
             continue;
         }
-        // Tolerate leading noise before the JSON object on a line.
         let slice = match cleaned.find('{') {
             Some(i) if i > 0 => &cleaned[i..],
             _ => cleaned.as_str(),
@@ -166,10 +266,15 @@ fn iter_json_events(output: &str) -> Vec<Value> {
 }
 
 /// Classify an agent run from its output and exit code rather than trusting the
-/// exit code alone — some agents print an error (auth/billing/usage limit, or a
-/// codex `turn.failed` event) and still exit 0. Ported from the Python loop's
-/// `classify_agent_result`.
+/// exit code alone. Ported from the Python loop's `classify_agent_result`.
 pub fn classify_agent_result(engine: &str, run: &AgentRun) -> Classification {
+    if run.timed_out {
+        return Classification {
+            status: AgentStatus::Timeout,
+            reason: "agent timed out".into(),
+        };
+    }
+
     let events = iter_json_events(&run.output);
     let mut combined = run.output.clone();
     for event in &events {
@@ -254,13 +359,12 @@ mod tests {
         AgentRun {
             output: output.to_string(),
             code,
+            timed_out: false,
         }
     }
 
     #[test]
     fn codex_failure_event_overrides_zero_exit() {
-        // The exact false-positive scenario: agent "succeeds" (exit 0) but its
-        // output says it failed.
         let r = run(r#"{"type":"turn.failed","message":"boom"}"#, Some(0));
         assert_eq!(
             classify_agent_result("codex", &r).status,
@@ -303,5 +407,54 @@ mod tests {
             classify_agent_result("true", &run("nope", Some(1))).status,
             AgentStatus::AgentFailed
         );
+    }
+
+    #[test]
+    fn timed_out_run_classifies_as_timeout() {
+        let mut r = run("", Some(0));
+        r.timed_out = true;
+        assert_eq!(
+            classify_agent_result("codex", &r).status,
+            AgentStatus::Timeout
+        );
+    }
+
+    #[test]
+    fn decide_stage_branches() {
+        use AgentStatus::*;
+        assert_eq!(decide_stage(Ok, true, true), StageDecision::Ok);
+        assert_eq!(
+            decide_stage(UsageLimit, true, true),
+            StageDecision::Fallback
+        );
+        assert_eq!(decide_stage(Timeout, true, true), StageDecision::Fallback);
+        assert_eq!(decide_stage(UsageLimit, false, true), StageDecision::Block);
+        assert_eq!(decide_stage(UsageLimit, true, false), StageDecision::Block);
+        assert_eq!(decide_stage(AgentFailed, true, true), StageDecision::Fail);
+    }
+
+    #[test]
+    fn timeout_kills_long_running_agent() {
+        // engine string is passed through verbatim; `# ...` swallows the prompt.
+        let exec = AgentExecutor::new("sleep 30 #");
+        let start = Instant::now();
+        let r = exec
+            .run("x", Path::new("."), Some(Duration::from_secs(1)))
+            .expect("spawns");
+        assert!(r.timed_out, "should have timed out");
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "killed promptly, took {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn captures_output_and_exit_code() {
+        let exec = AgentExecutor::new("sh -c 'printf OUTPUT; exit 0' --");
+        let r = exec.run("x", Path::new("."), None).expect("spawns");
+        assert!(!r.timed_out);
+        assert_eq!(r.code, Some(0));
+        assert!(r.output.contains("OUTPUT"), "got: {:?}", r.output);
     }
 }

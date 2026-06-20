@@ -1,400 +1,528 @@
-use crate::agents::{AgentExecutor, AgentStatus, classify_agent_result};
+use crate::agents::{
+    AgentExecutor, AgentStatus, StageDecision, classify_agent_result, decide_stage,
+};
 use crate::config::AgentLoopConfig;
 use crate::container::Container;
-use crate::state::{DoneTask, StateManager, Task};
+use crate::queue::{QueueStore, now_epoch};
+use crate::state::{
+    STATUS_BLOCKED, STATUS_DONE, STATUS_DONE_RED_BASELINE, STATUS_FAILED, STATUS_FIXING,
+    STATUS_IMPLEMENTING, STATUS_NEEDS_FIX, STATUS_NEEDS_REVIEW, STATUS_REVIEWING, Task,
+};
 use crate::workspace::Workspace;
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
+use std::time::Duration;
 use tracing::{info, warn};
 use uuid::Uuid;
 
-pub async fn run_implement_loop(
+/// Runtime knobs for the worker pool.
+#[derive(Clone)]
+pub struct LoopOpts {
+    pub workers_per_agent: usize,
+    pub lease_seconds: u64,
+    pub poll: Duration,
+    pub timeout: Option<Duration>,
+    pub fallback_enabled: bool,
+    pub deepseek_cmd: Option<String>,
+}
+
+enum StageResult {
+    Ok { label: String },
+    Block { reason: String },
+    Fail { reason: String },
+}
+
+/// Assign a balanced batch, then run a pool of per-engine worker threads that
+/// claim and process pipeline stages until the batch is drained. Returns an
+/// error if any task ends failed or blocked.
+pub fn run_implement_loop(
     config: &AgentLoopConfig,
-    state_manager: &mut StateManager,
-    tasks: Vec<Task>,
+    store: &QueueStore,
     max_total: usize,
+    opts: LoopOpts,
     workspace_dir: &Path,
 ) -> Result<()> {
-    let workspace = Arc::new(Workspace::new(workspace_dir.to_path_buf()));
-    let container = Arc::new(Container::new(&config.container_engine));
-
-    let config_engines = config.agent_engines.clone();
-    let check_cmd = config.check_cmd.clone();
-    let workspace_dir = workspace_dir.to_path_buf();
-
-    if config_engines.is_empty() {
+    let engines = config.agent_engines.clone();
+    if engines.is_empty() {
         anyhow::bail!("no agent_engines configured; nothing to run");
     }
 
-    let mut handles = Vec::new();
-
-    // Take up to max_total tasks
-    for (i, task) in tasks.into_iter().take(max_total).enumerate() {
-        let workspace = workspace.clone();
-        let container = container.clone();
-        let state_manager = state_manager.clone();
-        let engines = config_engines.clone();
-        let check_cmd = check_cmd.clone();
-        let workspace_dir = workspace_dir.clone();
-        let task_id = task.id.clone();
-
-        let handle = tokio::spawn(async move {
-            implement_task(
-                task,
-                i,
-                workspace,
-                container,
-                state_manager,
-                engines,
-                check_cmd,
-                workspace_dir,
-            )
-            .await
-        });
-
-        handles.push((task_id, handle));
+    let batch_id = format!("batch-{}", now_epoch());
+    let selected = store.assign_batch(&engines, max_total, &batch_id)?;
+    info!(
+        "batch {} assigned {} task(s) across engines {:?}",
+        batch_id,
+        selected.len(),
+        engines
+    );
+    if selected.is_empty() && !store.batch_has_open_work(Some(&batch_id))? {
+        info!("no queued tasks to implement");
+        return Ok(());
     }
 
-    // Wait for all concurrent tasks and aggregate the outcome so a failing run
-    // surfaces as a non-zero exit instead of a silent success.
-    let mut failures = 0usize;
-    let total = handles.len();
-    for (task_id, handle) in handles {
-        match handle.await {
-            Ok(Ok(())) => info!("Task {} completed successfully", task_id),
-            Ok(Err(e)) => {
-                warn!("Task {} failed: {:#}", task_id, e);
-                failures += 1;
-            }
-            Err(join_err) => {
-                warn!("Task {} panicked: {}", task_id, join_err);
-                failures += 1;
-            }
+    let workspace = Arc::new(Workspace::new(workspace_dir.to_path_buf()));
+    let container = Arc::new(Container::new(&config.container_engine));
+    let check_cmd = config.check_cmd.clone();
+    let workspace_dir = workspace_dir.to_path_buf();
+
+    let mut handles = Vec::new();
+    for engine in &engines {
+        for w in 0..opts.workers_per_agent.max(1) {
+            let engine = engine.clone();
+            let store = store.clone();
+            let workspace = workspace.clone();
+            let container = container.clone();
+            let check_cmd = check_cmd.clone();
+            let opts = opts.clone();
+            let workspace_dir = workspace_dir.clone();
+            let batch_id = batch_id.clone();
+            let label = format!("{engine}#{w}:{}", std::process::id());
+            handles.push(std::thread::spawn(move || {
+                worker_loop(
+                    engine,
+                    label,
+                    store,
+                    workspace,
+                    container,
+                    check_cmd,
+                    opts,
+                    workspace_dir,
+                    batch_id,
+                );
+            }));
         }
     }
-
-    if failures > 0 {
-        anyhow::bail!("{}/{} implement task(s) failed", failures, total);
+    for h in handles {
+        let _ = h.join();
     }
 
-    info!("All {} implement task(s) completed successfully", total);
+    // Aggregate the batch outcome.
+    let done = store.load_done()?;
+    let tasks = store.load_tasks()?;
+    let in_batch = |t: &&Task| t.batch_id.as_deref() == Some(batch_id.as_str());
+    let completed = done.iter().filter(in_batch).count();
+    let failed: Vec<&Task> = tasks
+        .iter()
+        .filter(|t| in_batch(t) && (t.status == STATUS_FAILED || t.status == STATUS_BLOCKED))
+        .collect();
+    info!(
+        "batch {}: {} completed, {} failed/blocked",
+        batch_id,
+        completed,
+        failed.len()
+    );
+    for t in &failed {
+        warn!(
+            "task {} ended {}: {}",
+            t.id,
+            t.status,
+            t.failure
+                .as_deref()
+                .or(t.blocked_reason.as_deref())
+                .unwrap_or("")
+        );
+    }
+    if !failed.is_empty() {
+        anyhow::bail!(
+            "{} task(s) failed or blocked in batch {}",
+            failed.len(),
+            batch_id
+        );
+    }
     Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn implement_task(
-    task: Task,
-    index: usize,
+fn worker_loop(
+    engine: String,
+    label: String,
+    store: QueueStore,
     workspace: Arc<Workspace>,
     container: Arc<Container>,
-    state_manager: StateManager,
-    engines: Vec<String>,
     check_cmd: String,
+    opts: LoopOpts,
     workspace_dir: PathBuf,
-) -> Result<()> {
-    info!("Implementing task: {}", task.id);
+    batch_id: String,
+) {
+    loop {
+        if store.stop_requested() {
+            info!("{label}: STOP file present, exiting");
+            return;
+        }
+        let claimed =
+            match store.claim_next_stage(&engine, Some(&batch_id), opts.lease_seconds, &label) {
+                Ok(Some(task)) => task,
+                Ok(None) => match store.batch_has_open_work(Some(&batch_id)) {
+                    Ok(true) => {
+                        std::thread::sleep(opts.poll);
+                        continue;
+                    }
+                    Ok(false) => return,
+                    Err(e) => {
+                        warn!("{label}: checking open work failed: {e:#}");
+                        return;
+                    }
+                },
+                Err(e) => {
+                    warn!("{label}: claim failed: {e:#}");
+                    std::thread::sleep(opts.poll);
+                    continue;
+                }
+            };
 
+        info!("{label}: claimed {} ({})", claimed.id, claimed.status);
+        let result = match claimed.status.as_str() {
+            STATUS_IMPLEMENTING => run_implement_stage(
+                &store,
+                &engine,
+                &claimed,
+                &workspace,
+                &container,
+                &check_cmd,
+                &opts,
+                &workspace_dir,
+            ),
+            STATUS_REVIEWING => run_review_stage(&store, &engine, &claimed, &opts, &workspace_dir),
+            STATUS_FIXING => run_fix_stage(
+                &store,
+                &engine,
+                &claimed,
+                &workspace,
+                &check_cmd,
+                &opts,
+                &workspace_dir,
+            ),
+            other => {
+                let _ = store.fail_task(
+                    &claimed.id,
+                    &format!("worker claimed unexpected status {other}"),
+                );
+                continue;
+            }
+        };
+        if let Err(e) = result {
+            warn!("{label}: stage error on {}: {e:#}", claimed.id);
+            let _ = store.fail_task(&claimed.id, &format!("{e:#}"));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_implement_stage(
+    store: &QueueStore,
+    engine: &str,
+    task: &Task,
+    workspace: &Workspace,
+    container: &Container,
+    check_cmd: &str,
+    opts: &LoopOpts,
+    workspace_dir: &Path,
+) -> Result<()> {
     let run_id = Uuid::new_v4().to_string();
     let run_dir = workspace_dir.join(".agent-loop").join("runs").join(&run_id);
     std::fs::create_dir_all(&run_dir)
         .with_context(|| format!("Failed to create run dir {:?}", run_dir))?;
 
-    if task.repos.is_empty() {
-        anyhow::bail!("task {} has no repos", task.id);
-    }
-
-    // Create one worktree per repo *inside* the run dir, and remember the real
-    // checkout paths — this is where the agents work and where the gate runs.
     let mut branches = Vec::new();
     let mut repo_worktrees: Vec<(String, PathBuf)> = Vec::new();
     for repo in &task.repos {
         let sanitized = Workspace::sanitize_repo(repo);
-        let branch_name = format!("agent-loop/{}-{}", run_id, sanitized);
-        let worktree_path = run_dir.join(&sanitized);
+        let branch = format!("agent-loop/{}-{}", run_id, sanitized);
+        let worktree = run_dir.join(&sanitized);
         workspace
-            .create_worktree(repo, &branch_name, &worktree_path)
+            .create_worktree(repo, &branch, &worktree)
             .with_context(|| format!("creating worktree for repo '{}'", repo))?;
-        branches.push(branch_name);
-        repo_worktrees.push((sanitized, worktree_path));
+        branches.push(branch);
+        repo_worktrees.push((sanitized, worktree));
     }
     let worktree_paths: Vec<PathBuf> = repo_worktrees.iter().map(|(_, p)| p.clone()).collect();
-
-    // Single-repo tasks run directly inside that repo; multi-repo tasks run in
-    // the parent run dir that holds every repo worktree as a subdirectory.
-    let agent_cwd = if worktree_paths.len() == 1 {
-        worktree_paths[0].clone()
-    } else {
-        run_dir.clone()
-    };
-
-    // Write dev/ helpers (including check.sh, which mirrors the gate) into each
-    // worktree so the agents can reproduce the exact green gate.
-    for worktree in &worktree_paths {
+    let agent_cwd = agent_cwd_for(&run_dir, &worktree_paths);
+    for wt in &worktree_paths {
         container
-            .write_wrappers(worktree, &check_cmd)
-            .with_context(|| format!("writing wrappers into {:?}", worktree))?;
+            .write_wrappers(wt, check_cmd)
+            .with_context(|| format!("writing wrappers into {:?}", wt))?;
     }
 
-    let n = engines.len();
-    let ws_display = agent_cwd.display().to_string();
+    // Persist the run identity so review/fix (possibly other workers) find it.
+    let branches_for_update = branches.clone();
+    let run_id_for_update = run_id.clone();
+    store.update_task(&task.id, move |t| {
+        t.run_id = Some(run_id_for_update);
+        t.branches = branches_for_update;
+    })?;
 
-    // --- baseline: record whether the gate was already green before any work,
-    // so a final failure on an already-red tree isn't blamed on the agents.
     let (baseline_green, _) = run_gate(
-        workspace.clone(),
-        check_cmd.clone(),
-        worktree_paths.clone(),
-        run_dir.clone(),
-        "00-baseline-check.log".to_string(),
-    )
-    .await?;
+        workspace,
+        check_cmd,
+        &worktree_paths,
+        &run_dir,
+        "00-baseline-check.log",
+    )?;
     info!(
-        "Task {} baseline check: {}",
+        "task {} baseline: {}",
         task.id,
         if baseline_green { "green" } else { "red" }
     );
 
-    // --- implement stage: rotate engines (starting at the task's primary) until
-    // one completes cleanly AND actually changes the worktree.
-    let mut implementer: Option<(usize, String)> = None;
-    for attempt in 0..n {
-        let idx = (index + attempt) % n;
-        let engine = engines[idx].clone();
-        info!(
-            "Task {} implement attempt {}/{} with agent {}",
-            task.id,
-            attempt + 1,
-            n,
-            engine
-        );
-        let prompt = implementation_prompt(&ws_display, &task, &engine, &check_cmd);
-        let log_name = format!("01-{}-implement.log", Workspace::sanitize_repo(&engine));
-        let (status, reason) = run_agent_stage(
-            &engine,
-            prompt,
-            agent_cwd.clone(),
-            run_dir.clone(),
-            log_name,
-            &task.id,
-        )
-        .await;
-        if status != AgentStatus::Ok {
-            warn!(
-                "implement: agent {} not OK for {} ({})",
-                engine, task.id, reason
-            );
-            continue;
+    let prompt = implementation_prompt(&agent_cwd.display().to_string(), task, engine, check_cmd);
+    match run_stage_with_fallback(
+        engine,
+        opts,
+        &prompt,
+        &agent_cwd,
+        &run_dir,
+        "01",
+        "implement",
+    ) {
+        StageResult::Ok { label } => {
+            if !worktrees_changed(workspace, &worktree_paths)? {
+                warn!("implement: {} produced no changes for {}", label, task.id);
+                store.fail_task(&task.id, "implement stage produced no changes")?;
+                return Ok(());
+            }
+            capture_diffs(&repo_worktrees, &run_dir, "diff-after-implement");
+            let _ = run_gate(
+                workspace,
+                check_cmd,
+                &worktree_paths,
+                &run_dir,
+                "02-implement-check.log",
+            )?;
+            store.update_task(&task.id, move |t| {
+                t.status = STATUS_NEEDS_REVIEW.to_string();
+                t.implementer = Some(label);
+                t.baseline_check_green = Some(baseline_green);
+                t.lease_owner = None;
+                t.lease_until = None;
+                t.previous_status = None;
+            })?;
+            info!("task {} implemented, -> needs_review", task.id);
         }
-        if !worktrees_changed(workspace.clone(), worktree_paths.clone()).await? {
-            warn!(
-                "implement: agent {} produced no changes for {}",
-                engine, task.id
-            );
-            continue;
-        }
-        implementer = Some((idx, engine));
-        break;
+        StageResult::Block { reason } => store.block_task(&task.id, &reason)?,
+        StageResult::Fail { reason } => store.fail_task(&task.id, &reason)?,
     }
-    let (impl_idx, impl_engine) = implementer.ok_or_else(|| {
-        anyhow::anyhow!(
-            "implement stage failed for all {} engine(s) on task {}",
-            n,
-            task.id
-        )
-    })?;
-    capture_diffs(&repo_worktrees, &run_dir, "diff-after-implement");
-    let _ = run_gate(
-        workspace.clone(),
-        check_cmd.clone(),
-        worktree_paths.clone(),
-        run_dir.clone(),
-        "02-implement-check.log".to_string(),
-    )
-    .await?;
-
-    // --- review stage: a *different* agent reviews the implementation (read
-    // only). With a single engine configured it reviews its own work.
-    let review_engine = engines[(impl_idx + 1) % n].clone();
-    let review_log_name = format!("03-{}-review.log", Workspace::sanitize_repo(&review_engine));
-    let review_log_path = run_dir.join(&review_log_name);
-    let (rstatus, rreason) = run_agent_stage(
-        &review_engine,
-        review_prompt(&ws_display, &task),
-        agent_cwd.clone(),
-        run_dir.clone(),
-        review_log_name,
-        &task.id,
-    )
-    .await;
-    if rstatus != AgentStatus::Ok {
-        anyhow::bail!(
-            "review stage failed on task {} (agent {}): {}",
-            task.id,
-            review_engine,
-            rreason
-        );
-    }
-
-    // --- fix stage: the implementer addresses review findings.
-    let fix_log_name = format!("04-{}-fix.log", Workspace::sanitize_repo(&impl_engine));
-    let (fstatus, freason) = run_agent_stage(
-        &impl_engine,
-        fix_prompt(&ws_display, &task, &review_log_path, &check_cmd),
-        agent_cwd.clone(),
-        run_dir.clone(),
-        fix_log_name,
-        &task.id,
-    )
-    .await;
-    if fstatus != AgentStatus::Ok {
-        anyhow::bail!(
-            "fix stage failed on task {} (agent {}): {}",
-            task.id,
-            impl_engine,
-            freason
-        );
-    }
-    capture_diffs(&repo_worktrees, &run_dir, "diff-final");
-
-    // --- final check: green => done. Red but baseline was already red =>
-    // done_red_baseline (flag for manual review). Red on a clean baseline => fail.
-    let (final_green, final_fails) = run_gate(
-        workspace.clone(),
-        check_cmd.clone(),
-        worktree_paths.clone(),
-        run_dir.clone(),
-        "05-final-check.log".to_string(),
-    )
-    .await?;
-    let status = if final_green {
-        "done".to_string()
-    } else if !baseline_green {
-        warn!(
-            "Task {}: final check failed but the baseline was already red; marking done_red_baseline",
-            task.id
-        );
-        "done_red_baseline".to_string()
-    } else {
-        anyhow::bail!(
-            "final check failed on task {} (baseline was green): {:?}",
-            task.id,
-            final_fails
-        );
-    };
-
-    let reviewer = if n > 1 { Some(review_engine) } else { None };
-    let done_task = DoneTask {
-        task: task.clone(),
-        run_id,
-        status: status.clone(),
-        branches,
-        implementer: impl_engine.clone(),
-        reviewer: reviewer.clone(),
-        baseline_check_green: baseline_green,
-        final_check_green: final_green,
-        checklist_path: Some(review_log_path.to_string_lossy().into_owned()),
-        passes: 0,
-    };
-    state_manager
-        .append_done_task(&done_task)
-        .context("recording done task")?;
-    info!(
-        "Task {} completed ({}) — implemented by {}, reviewed by {}",
-        task.id,
-        status,
-        impl_engine,
-        reviewer.as_deref().unwrap_or("(self)")
-    );
-
     Ok(())
 }
 
-/// Run one agent stage: invoke the engine, persist its transcript, and classify
-/// the result from the output (not just the exit code). Returns (status, reason).
-async fn run_agent_stage(
+fn run_review_stage(
+    store: &QueueStore,
     engine: &str,
-    prompt: String,
-    cwd: PathBuf,
-    run_dir: PathBuf,
-    log_name: String,
-    task_id: &str,
-) -> (AgentStatus, String) {
-    let engine_owned = engine.to_string();
-    let exec = AgentExecutor::new(engine);
-    let res = tokio::task::spawn_blocking(move || exec.run(&prompt, &cwd)).await;
-    let run = match res {
-        Ok(Ok(r)) => r,
-        Ok(Err(e)) => return (AgentStatus::AgentFailed, format!("failed to start: {e}")),
-        Err(e) => {
-            return (
-                AgentStatus::AgentFailed,
-                format!("spawn_blocking failed: {e}"),
-            );
+    task: &Task,
+    opts: &LoopOpts,
+    workspace_dir: &Path,
+) -> Result<()> {
+    let run_id = task
+        .run_id
+        .clone()
+        .ok_or_else(|| anyhow::anyhow!("review stage for {} has no run_id", task.id))?;
+    let (run_dir, _repo_worktrees, agent_cwd) = compute_paths(workspace_dir, task, &run_id);
+
+    let prompt = review_prompt(&agent_cwd.display().to_string(), task);
+    match run_stage_with_fallback(engine, opts, &prompt, &agent_cwd, &run_dir, "03", "review") {
+        StageResult::Ok { label } => {
+            store.update_task(&task.id, move |t| {
+                t.status = STATUS_NEEDS_FIX.to_string();
+                t.reviewer = Some(label);
+                t.lease_owner = None;
+                t.lease_until = None;
+                t.previous_status = None;
+            })?;
+            info!("task {} reviewed, -> needs_fix", task.id);
         }
-    };
-    let log_path = run_dir.join(&log_name);
-    if let Err(e) = std::fs::write(&log_path, &run.output) {
-        warn!(
-            "Failed to write agent log {:?} for {}: {}",
-            log_path, task_id, e
-        );
+        StageResult::Block { reason } => store.block_task(&task.id, &reason)?,
+        StageResult::Fail { reason } => store.fail_task(&task.id, &reason)?,
     }
-    let classification = classify_agent_result(&engine_owned, &run);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_fix_stage(
+    store: &QueueStore,
+    engine: &str,
+    task: &Task,
+    workspace: &Workspace,
+    check_cmd: &str,
+    opts: &LoopOpts,
+    workspace_dir: &Path,
+) -> Result<()> {
+    let run_id = task
+        .run_id
+        .clone()
+        .ok_or_else(|| anyhow::anyhow!("fix stage for {} has no run_id", task.id))?;
+    let (run_dir, repo_worktrees, agent_cwd) = compute_paths(workspace_dir, task, &run_id);
+    let worktree_paths: Vec<PathBuf> = repo_worktrees.iter().map(|(_, p)| p.clone()).collect();
+    let review_log = run_dir.join(format!(
+        "03-{}-review.log",
+        Workspace::sanitize_repo(task.reviewer.as_deref().unwrap_or("review"))
+    ));
+
+    let prompt = fix_prompt(
+        &agent_cwd.display().to_string(),
+        task,
+        &review_log,
+        check_cmd,
+    );
+    match run_stage_with_fallback(engine, opts, &prompt, &agent_cwd, &run_dir, "04", "fix") {
+        StageResult::Ok { .. } => {
+            capture_diffs(&repo_worktrees, &run_dir, "diff-final");
+            let (final_green, fails) = run_gate(
+                workspace,
+                check_cmd,
+                &worktree_paths,
+                &run_dir,
+                "05-final-check.log",
+            )?;
+            let baseline_green = task.baseline_check_green.unwrap_or(false);
+            if final_green {
+                store.complete_done(&task.id, STATUS_DONE, |t| t.final_check_green = Some(true))?;
+                info!("task {} done", task.id);
+            } else if !baseline_green {
+                warn!(
+                    "task {}: final check red but baseline was already red -> done_red_baseline",
+                    task.id
+                );
+                store.complete_done(&task.id, STATUS_DONE_RED_BASELINE, |t| {
+                    t.final_check_green = Some(false)
+                })?;
+            } else {
+                store.fail_task(
+                    &task.id,
+                    &format!("final check failed (baseline was green): {fails:?}"),
+                )?;
+            }
+        }
+        StageResult::Block { reason } => store.block_task(&task.id, &reason)?,
+        StageResult::Fail { reason } => store.fail_task(&task.id, &reason)?,
+    }
+    Ok(())
+}
+
+/// Run a stage's agent, falling back to deepseek when the primary is blocked by
+/// a usage limit / timeout.
+fn run_stage_with_fallback(
+    engine: &str,
+    opts: &LoopOpts,
+    prompt: &str,
+    cwd: &Path,
+    run_dir: &Path,
+    num: &str,
+    stage: &str,
+) -> StageResult {
+    let log = format!("{num}-{}-{stage}.log", Workspace::sanitize_repo(engine));
+    let (status, reason) = run_one_agent(engine, engine, prompt, cwd, run_dir, &log, opts.timeout);
+    match decide_stage(status, opts.fallback_enabled, opts.deepseek_cmd.is_some()) {
+        StageDecision::Ok => StageResult::Ok {
+            label: engine.to_string(),
+        },
+        StageDecision::Fallback => {
+            let deepseek = opts.deepseek_cmd.as_deref().unwrap_or("");
+            let log = format!("{num}-deepseek-{stage}-fallback.log");
+            let (st2, reason2) = run_one_agent(
+                deepseek,
+                "deepseek",
+                prompt,
+                cwd,
+                run_dir,
+                &log,
+                opts.timeout,
+            );
+            match decide_stage(st2, false, false) {
+                StageDecision::Ok => StageResult::Ok {
+                    label: "deepseek".to_string(),
+                },
+                _ => StageResult::Block {
+                    reason: format!("{engine}: {reason}; deepseek fallback: {reason2}"),
+                },
+            }
+        }
+        StageDecision::Block => StageResult::Block { reason },
+        StageDecision::Fail => StageResult::Fail { reason },
+    }
+}
+
+/// Run one agent invocation: `cmd_engine` builds/runs it, `label` is used for
+/// classification and the log filename. Never panics; a spawn failure maps to
+/// AgentFailed.
+fn run_one_agent(
+    cmd_engine: &str,
+    label: &str,
+    prompt: &str,
+    cwd: &Path,
+    run_dir: &Path,
+    log_name: &str,
+    timeout: Option<Duration>,
+) -> (AgentStatus, String) {
+    let exec = AgentExecutor::new(cmd_engine);
+    let run = match exec.run(prompt, cwd, timeout) {
+        Ok(run) => run,
+        Err(e) => return (AgentStatus::AgentFailed, format!("failed to start: {e}")),
+    };
+    if let Err(e) = std::fs::write(run_dir.join(log_name), &run.output) {
+        warn!("Failed to write agent log {}: {}", log_name, e);
+    }
+    let classification = classify_agent_result(label, &run);
     (classification.status, classification.reason)
 }
 
-/// True if any worktree has changes beyond the `dev/` wrappers we wrote.
-async fn worktrees_changed(ws: Arc<Workspace>, worktrees: Vec<PathBuf>) -> Result<bool> {
-    match tokio::task::spawn_blocking(move || -> Result<bool> {
-        for wt in &worktrees {
-            if ws.has_agent_changes(wt)? {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    })
-    .await
-    {
-        Ok(inner) => inner,
-        Err(e) => Err(anyhow::anyhow!("change-detection task panicked: {e}")),
+fn agent_cwd_for(run_dir: &Path, worktree_paths: &[PathBuf]) -> PathBuf {
+    if worktree_paths.len() == 1 {
+        worktree_paths[0].clone()
+    } else {
+        run_dir.to_path_buf()
     }
 }
 
-/// Run the check command in every worktree (all must pass), write the combined
-/// output to `run_dir/log_name`, and return (all_green, failure_lines).
-async fn run_gate(
-    ws: Arc<Workspace>,
-    check_cmd: String,
-    worktrees: Vec<PathBuf>,
-    run_dir: PathBuf,
-    log_name: String,
+fn compute_paths(
+    workspace_dir: &Path,
+    task: &Task,
+    run_id: &str,
+) -> (PathBuf, Vec<(String, PathBuf)>, PathBuf) {
+    let run_dir = workspace_dir.join(".agent-loop").join("runs").join(run_id);
+    let mut repo_worktrees = Vec::new();
+    for repo in &task.repos {
+        let sanitized = Workspace::sanitize_repo(repo);
+        let path = run_dir.join(&sanitized);
+        repo_worktrees.push((sanitized, path));
+    }
+    let worktree_paths: Vec<PathBuf> = repo_worktrees.iter().map(|(_, p)| p.clone()).collect();
+    let agent_cwd = agent_cwd_for(&run_dir, &worktree_paths);
+    (run_dir, repo_worktrees, agent_cwd)
+}
+
+fn run_gate(
+    workspace: &Workspace,
+    check_cmd: &str,
+    worktrees: &[PathBuf],
+    run_dir: &Path,
+    log_name: &str,
 ) -> Result<(bool, Vec<String>)> {
-    match tokio::task::spawn_blocking(move || -> Result<(bool, Vec<String>)> {
-        let mut all_green = true;
-        let mut all_fails = Vec::new();
-        let mut log = String::new();
-        for wt in &worktrees {
-            let (green, fails, output) = ws.run_check(&check_cmd, wt)?;
-            log.push_str(&output);
-            log.push('\n');
-            if !green {
-                all_green = false;
-                all_fails.extend(fails);
-            }
+    let mut all_green = true;
+    let mut all_fails = Vec::new();
+    let mut log = String::new();
+    for wt in worktrees {
+        let (green, fails, output) = workspace.run_check(check_cmd, wt)?;
+        log.push_str(&output);
+        log.push('\n');
+        if !green {
+            all_green = false;
+            all_fails.extend(fails);
         }
-        let _ = std::fs::write(run_dir.join(&log_name), log);
-        Ok((all_green, all_fails))
-    })
-    .await
-    {
-        Ok(inner) => inner,
-        Err(e) => Err(anyhow::anyhow!("gate task panicked: {e}")),
     }
+    let _ = std::fs::write(run_dir.join(log_name), log);
+    Ok((all_green, all_fails))
 }
 
-/// Capture `git diff` of each worktree into a patch file for later review.
+fn worktrees_changed(workspace: &Workspace, worktrees: &[PathBuf]) -> Result<bool> {
+    for wt in worktrees {
+        if workspace.has_agent_changes(wt)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn capture_diffs(repo_worktrees: &[(String, PathBuf)], run_dir: &Path, prefix: &str) {
     for (repo, worktree) in repo_worktrees {
         match Command::new("git")

@@ -1,109 +1,86 @@
-use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 
+// Task lifecycle. queued -> implementing -> needs_review -> reviewing
+// -> needs_fix -> fixing -> done/done_red_baseline. failed/blocked_agent_limit
+// are terminal-but-retained (left in tasks.jsonl for inspection).
+pub const STATUS_QUEUED: &str = "queued";
+pub const STATUS_IMPLEMENTING: &str = "implementing";
+pub const STATUS_NEEDS_REVIEW: &str = "needs_review";
+pub const STATUS_REVIEWING: &str = "reviewing";
+pub const STATUS_NEEDS_FIX: &str = "needs_fix";
+pub const STATUS_FIXING: &str = "fixing";
+pub const STATUS_DONE: &str = "done";
+pub const STATUS_DONE_RED_BASELINE: &str = "done_red_baseline";
+pub const STATUS_FAILED: &str = "failed";
+pub const STATUS_BLOCKED: &str = "blocked_agent_limit";
+
+/// Statuses that mean a worker holds the task mid-stage (lease applies).
+pub fn is_in_progress(status: &str) -> bool {
+    matches!(
+        status,
+        STATUS_IMPLEMENTING | STATUS_REVIEWING | STATUS_FIXING
+    )
+}
+
+/// Statuses that still have work to do in a batch.
+pub fn is_open(status: &str) -> bool {
+    matches!(
+        status,
+        STATUS_QUEUED
+            | STATUS_NEEDS_REVIEW
+            | STATUS_NEEDS_FIX
+            | STATUS_IMPLEMENTING
+            | STATUS_REVIEWING
+            | STATUS_FIXING
+    )
+}
+
+fn default_status() -> String {
+    STATUS_QUEUED.to_string()
+}
+
+/// A task flows through the queue accumulating scheduler and run metadata. The
+/// minimal input form ({id, prompt, repos}) parses via serde defaults; done
+/// rows are tasks in a terminal state appended to done.jsonl.
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct Task {
     pub id: String,
     pub prompt: String,
     pub repos: Vec<String>,
-}
 
-#[derive(Debug, Deserialize, Serialize, Clone)]
-pub struct DoneTask {
-    pub task: Task,
-    pub run_id: String,
-    // "done" or "done_red_baseline" (final check failed but baseline was already red).
+    // --- scheduler state ---
+    #[serde(default = "default_status")]
     pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_owner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_until: Option<u64>, // unix epoch seconds
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_status: Option<String>,
+
+    // --- run results ---
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub branches: Vec<String>,
-    pub implementer: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub implementer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reviewer: Option<String>,
-    pub baseline_check_green: bool,
-    pub final_check_green: bool,
-    pub checklist_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_check_green: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_check_green: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_reason: Option<String>,
+    #[serde(default)]
     pub passes: usize,
-}
-
-#[derive(Clone)]
-pub struct StateManager {
-    queue_dir: PathBuf,
-    // Serializes concurrent appends to done.jsonl across spawned tasks.
-    write_lock: Arc<Mutex<()>>,
-}
-
-impl StateManager {
-    pub fn new(workspace_dir: &Path) -> Result<Self> {
-        let loop_dir = workspace_dir.join(".agent-loop");
-        let queue_dir = loop_dir.join("queue");
-        fs::create_dir_all(&queue_dir)
-            .with_context(|| format!("Failed to create queue dir at {:?}", queue_dir))?;
-        Ok(Self {
-            queue_dir,
-            write_lock: Arc::new(Mutex::new(())),
-        })
-    }
-
-    pub fn load_tasks(&self) -> Result<Vec<Task>> {
-        let path = self.queue_dir.join("tasks.jsonl");
-        if !path.exists() {
-            return Ok(Vec::new());
-        }
-        let file = fs::File::open(&path)?;
-        let reader = BufReader::new(file);
-        let mut tasks = Vec::new();
-        for line in reader.lines() {
-            let line = line?;
-            if line.trim().is_empty() {
-                continue;
-            }
-            let task: Task = serde_json::from_str(&line)
-                .with_context(|| format!("Failed to parse task: {}", line))?;
-            tasks.push(task);
-        }
-        Ok(tasks)
-    }
-
-    pub fn append_done_task(&self, done_task: &DoneTask) -> Result<()> {
-        let path = self.queue_dir.join("done.jsonl");
-        // Build the full line first, then write it under the lock in a single
-        // call so concurrent tasks can't interleave partial lines.
-        let mut line = serde_json::to_string(done_task)?;
-        line.push('\n');
-        let _guard = self
-            .write_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .with_context(|| format!("Failed to open {:?} for append", path))?;
-        file.write_all(line.as_bytes())?;
-        Ok(())
-    }
-
-    // Consumed by the e2e and merge loops (src/e2e.rs, src/merge.rs).
-    #[allow(dead_code)]
-    pub fn load_done_tasks(&self) -> Result<Vec<DoneTask>> {
-        let path = self.queue_dir.join("done.jsonl");
-        if !path.exists() {
-            return Ok(Vec::new());
-        }
-        let file = fs::File::open(&path)?;
-        let reader = BufReader::new(file);
-        let mut tasks = Vec::new();
-        for line in reader.lines() {
-            let line = line?;
-            if line.trim().is_empty() {
-                continue;
-            }
-            let task: DoneTask = serde_json::from_str(&line)
-                .with_context(|| format!("Failed to parse done task: {}", line))?;
-            tasks.push(task);
-        }
-        Ok(tasks)
-    }
 }

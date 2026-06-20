@@ -18,7 +18,7 @@ The `agent-loop.toml` can configure:
 
 Review the files and directories to make a best reasoned hypothesis for the `check_cmd` and create the `agent-loop.toml` file. Please briefly summarize your reasoning when done.";
 
-    let run = agent.run(prompt, workspace_dir)?;
+    let run = agent.run(prompt, workspace_dir, None)?;
     let classification = classify_agent_result(engine, &run);
     if classification.status != AgentStatus::Ok {
         warn!(
