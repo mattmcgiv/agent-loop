@@ -113,9 +113,14 @@ impl Workspace {
         Ok(false)
     }
 
-    pub fn run_check(&self, check_cmd: &str, target_dir: &Path) -> Result<(bool, Vec<String>)> {
-        // Run check_cmd in the target dir.
-        // Return (is_success, failed_files_or_reasons)
+    /// Run `check_cmd` in `target_dir`. Returns (is_success, failure_lines,
+    /// combined_output) — the output is returned so the caller can persist a
+    /// per-stage check log.
+    pub fn run_check(
+        &self,
+        check_cmd: &str,
+        target_dir: &Path,
+    ) -> Result<(bool, Vec<String>, String)> {
         let output = Command::new("sh")
             .arg("-c")
             .arg(check_cmd)
@@ -144,7 +149,12 @@ impl Workspace {
             fails.push("NONTEST_BUILD_OR_LINT_ERROR".to_string());
         }
 
-        Ok((is_success, fails))
+        let combined = format!(
+            "$ {check_cmd}  (in {target_dir:?}, exit={})\n{stdout}{stderr}",
+            output.status.code().unwrap_or(-1)
+        );
+
+        Ok((is_success, fails, combined))
     }
 }
 

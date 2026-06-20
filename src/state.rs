@@ -16,7 +16,13 @@ pub struct Task {
 pub struct DoneTask {
     pub task: Task,
     pub run_id: String,
+    // "done" or "done_red_baseline" (final check failed but baseline was already red).
+    pub status: String,
     pub branches: Vec<String>,
+    pub implementer: String,
+    pub reviewer: Option<String>,
+    pub baseline_check_green: bool,
+    pub final_check_green: bool,
     pub checklist_path: Option<String>,
     pub passes: usize,
 }
