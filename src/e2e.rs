@@ -145,6 +145,13 @@ fn validate_one_task(
             warn!("E2E: failed to write wrappers in {:?}: {e:#}", worktree);
         }
     }
+    if !repo_worktrees
+        .iter()
+        .any(|(_sanitized, worktree)| worktree == &agent_cwd)
+        && let Err(e) = container.write_wrappers(&agent_cwd, &config.check_cmd)
+    {
+        warn!("E2E: failed to write wrappers in {:?}: {e:#}", agent_cwd);
+    }
 
     let worktree_paths: Vec<PathBuf> = repo_worktrees.iter().map(|(_, p)| p.clone()).collect();
 
@@ -160,6 +167,8 @@ fn validate_one_task(
             &workspace,
             &config.check_cmd,
             &worktree_paths,
+            &agent_cwd,
+            config.check_scope,
             &run_dir,
             &log_name,
         ) {
@@ -190,6 +199,8 @@ fn validate_one_task(
                     &workspace,
                     &config.check_cmd,
                     &worktree_paths,
+                    &agent_cwd,
+                    config.check_scope,
                     &run_dir,
                     &recheck_log,
                 ) {
@@ -456,6 +467,7 @@ mod tests {
             agent_engines,
             container_engine: "container".to_string(),
             check_cmd: check_cmd.to_string(),
+            check_scope: crate::config::CheckScope::EachRepo,
             deepseek_cmd: None,
         }
     }

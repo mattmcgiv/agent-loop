@@ -828,6 +828,7 @@ mod tests {
             agent_engines: vec![engine.to_string()],
             container_engine: "container".to_string(),
             check_cmd: check_cmd.to_string(),
+            check_scope: crate::config::CheckScope::EachRepo,
             deepseek_cmd: None,
         }
     }

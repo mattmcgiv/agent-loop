@@ -1,7 +1,7 @@
 use crate::agents::{
     AgentExecutor, AgentStatus, StageDecision, classify_agent_result, decide_stage,
 };
-use crate::config::AgentLoopConfig;
+use crate::config::{AgentLoopConfig, CheckScope};
 use crate::container::Container;
 use crate::queue::{QueueStore, now_epoch};
 use crate::state::{
@@ -65,6 +65,7 @@ pub fn run_implement_loop(
     let workspace = Arc::new(Workspace::new(workspace_dir.to_path_buf()));
     let container = Arc::new(Container::new(&config.container_engine));
     let check_cmd = config.check_cmd.clone();
+    let check_scope = config.check_scope;
     let workspace_dir = workspace_dir.to_path_buf();
 
     let mut handles = Vec::new();
@@ -75,6 +76,7 @@ pub fn run_implement_loop(
             let workspace = workspace.clone();
             let container = container.clone();
             let check_cmd = check_cmd.clone();
+            let check_scope = check_scope;
             let opts = opts.clone();
             let workspace_dir = workspace_dir.clone();
             let batch_id = batch_id.clone();
@@ -87,6 +89,7 @@ pub fn run_implement_loop(
                     workspace,
                     container,
                     check_cmd,
+                    check_scope,
                     opts,
                     workspace_dir,
                     batch_id,
@@ -142,6 +145,7 @@ fn worker_loop(
     workspace: Arc<Workspace>,
     container: Arc<Container>,
     check_cmd: String,
+    check_scope: CheckScope,
     opts: LoopOpts,
     workspace_dir: PathBuf,
     batch_id: String,
@@ -181,6 +185,7 @@ fn worker_loop(
                 &workspace,
                 &container,
                 &check_cmd,
+                check_scope,
                 &opts,
                 &workspace_dir,
             ),
@@ -191,6 +196,7 @@ fn worker_loop(
                 &claimed,
                 &workspace,
                 &check_cmd,
+                check_scope,
                 &opts,
                 &workspace_dir,
             ),
@@ -217,6 +223,7 @@ fn run_implement_stage(
     workspace: &Workspace,
     container: &Container,
     check_cmd: &str,
+    check_scope: CheckScope,
     opts: &LoopOpts,
     workspace_dir: &Path,
 ) -> Result<()> {
@@ -244,6 +251,11 @@ fn run_implement_stage(
             .write_wrappers(wt, check_cmd)
             .with_context(|| format!("writing wrappers into {:?}", wt))?;
     }
+    if !worktree_paths.iter().any(|wt| wt == &agent_cwd) {
+        container
+            .write_wrappers(&agent_cwd, check_cmd)
+            .with_context(|| format!("writing wrappers into {:?}", agent_cwd))?;
+    }
 
     // Persist the run identity so review/fix (possibly other workers) find it.
     let branches_for_update = branches.clone();
@@ -257,6 +269,8 @@ fn run_implement_stage(
         workspace,
         check_cmd,
         &worktree_paths,
+        &agent_cwd,
+        check_scope,
         &run_dir,
         "00-baseline-check.log",
     )?;
@@ -287,6 +301,8 @@ fn run_implement_stage(
                 workspace,
                 check_cmd,
                 &worktree_paths,
+                &agent_cwd,
+                check_scope,
                 &run_dir,
                 "02-implement-check.log",
             )?;
@@ -344,6 +360,7 @@ fn run_fix_stage(
     task: &Task,
     workspace: &Workspace,
     check_cmd: &str,
+    check_scope: CheckScope,
     opts: &LoopOpts,
     workspace_dir: &Path,
 ) -> Result<()> {
@@ -371,6 +388,8 @@ fn run_fix_stage(
                 workspace,
                 check_cmd,
                 &worktree_paths,
+                &agent_cwd,
+                check_scope,
                 &run_dir,
                 "05-final-check.log",
             )?;
@@ -495,14 +514,20 @@ pub(crate) fn run_gate(
     workspace: &Workspace,
     check_cmd: &str,
     worktrees: &[PathBuf],
+    agent_cwd: &Path,
+    check_scope: CheckScope,
     run_dir: &Path,
     log_name: &str,
 ) -> Result<(bool, Vec<String>)> {
     let mut all_green = true;
     let mut all_fails = Vec::new();
     let mut log = String::new();
-    for wt in worktrees {
-        let (green, fails, output) = workspace.run_check(check_cmd, wt)?;
+    let check_dirs: Vec<PathBuf> = match check_scope {
+        CheckScope::EachRepo => worktrees.to_vec(),
+        CheckScope::AgentCwd => vec![agent_cwd.to_path_buf()],
+    };
+    for check_dir in check_dirs {
+        let (green, fails, output) = workspace.run_check(check_cmd, &check_dir)?;
         log.push_str(&output);
         log.push('\n');
         if !green {
@@ -674,6 +699,7 @@ exit 1
             agent_engines: vec![engine],
             container_engine: "container".to_string(),
             check_cmd: "test -f tracked.txt".to_string(),
+            check_scope: CheckScope::EachRepo,
             deepseek_cmd: None,
         };
 
@@ -819,6 +845,8 @@ exit 1
             "test -f ok",
             &[pass.clone(), fail.clone()],
             &logs,
+            CheckScope::EachRepo,
+            &logs,
             "gate.log",
         )
         .unwrap();
@@ -828,6 +856,36 @@ exit 1
         let log = std::fs::read_to_string(logs.join("gate.log")).unwrap();
         assert!(log.contains(&format!("in {pass:?}")));
         assert!(log.contains(&format!("in {fail:?}")));
+    }
+
+    #[test]
+    fn run_gate_can_execute_once_from_agent_cwd_for_multi_repo_workspaces() {
+        let temp = temp_dir("agent-loop-implement-gate-agent-cwd");
+        let run_dir = temp.join("run");
+        let frontend = run_dir.join("fmft-frontend");
+        let api = run_dir.join("Healthcare-Assessment-API");
+        std::fs::create_dir_all(&frontend).unwrap();
+        std::fs::create_dir_all(&api).unwrap();
+        std::fs::write(run_dir.join("combined-ok"), "").unwrap();
+        let workspace = Workspace::new(temp.path().to_path_buf());
+
+        let (green, fails) = run_gate(
+            &workspace,
+            "test -f combined-ok",
+            &[frontend.clone(), api.clone()],
+            &run_dir,
+            CheckScope::AgentCwd,
+            &run_dir,
+            "gate.log",
+        )
+        .unwrap();
+
+        assert!(green);
+        assert!(fails.is_empty());
+        let log = std::fs::read_to_string(run_dir.join("gate.log")).unwrap();
+        assert!(log.contains(&format!("in {run_dir:?}")));
+        assert!(!log.contains(&format!("in {frontend:?}")));
+        assert!(!log.contains(&format!("in {api:?}")));
     }
 
     #[test]
@@ -857,6 +915,7 @@ exit 1
             &red_task,
             &workspace,
             "test -f missing",
+            CheckScope::EachRepo,
             &opts,
             temp.path(),
         )
@@ -867,6 +926,7 @@ exit 1
             &green_task,
             &workspace,
             "test -f missing",
+            CheckScope::EachRepo,
             &opts,
             temp.path(),
         )

@@ -11,10 +11,23 @@ pub struct AgentLoopConfig {
     pub container_engine: String,
     #[serde(default = "default_check_cmd")]
     pub check_cmd: String,
+    #[serde(default = "default_check_scope")]
+    pub check_scope: CheckScope,
     /// Command for the deepseek fallback used when a primary agent is blocked by
     /// a usage limit / timeout. None disables the fallback by config.
     #[serde(default = "default_deepseek_cmd")]
     pub deepseek_cmd: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckScope {
+    /// Run the configured check once in each repo worktree. This preserves the
+    /// original behavior and works well for single-repo tasks.
+    EachRepo,
+    /// Run the configured check once from the same cwd the agent sees. For
+    /// multi-repo tasks this is the run directory containing all repo worktrees.
+    AgentCwd,
 }
 
 fn default_agent_engines() -> Vec<String> {
@@ -38,6 +51,10 @@ fn default_check_cmd() -> String {
     "./dev/check.sh".to_string()
 }
 
+fn default_check_scope() -> CheckScope {
+    CheckScope::EachRepo
+}
+
 impl AgentLoopConfig {
     pub fn load(workspace_dir: &Path) -> Result<Self> {
         let config_path = workspace_dir.join("agent-loop.toml");
@@ -53,6 +70,7 @@ impl AgentLoopConfig {
                 agent_engines: default_agent_engines(),
                 container_engine: default_container_engine(),
                 check_cmd: default_check_cmd(),
+                check_scope: default_check_scope(),
                 deepseek_cmd: default_deepseek_cmd(),
             })
         }
@@ -73,6 +91,7 @@ mod tests {
         assert_eq!(config.agent_engines, vec!["codex", "claude"]);
         assert_eq!(config.container_engine, "container");
         assert_eq!(config.check_cmd, "./dev/check.sh");
+        assert_eq!(config.check_scope, CheckScope::EachRepo);
         assert!(config.deepseek_cmd.as_deref().unwrap().contains("deepseek"));
     }
 
@@ -85,6 +104,7 @@ mod tests {
 agent_engines = ["one", "two"]
 container_engine = "docker"
 check_cmd = "cargo test"
+check_scope = "agent_cwd"
 "#,
         )
         .unwrap();
@@ -94,6 +114,7 @@ check_cmd = "cargo test"
         assert_eq!(config.agent_engines, vec!["one", "two"]);
         assert_eq!(config.container_engine, "docker");
         assert_eq!(config.check_cmd, "cargo test");
+        assert_eq!(config.check_scope, CheckScope::AgentCwd);
         assert!(config.deepseek_cmd.is_some());
     }
 
