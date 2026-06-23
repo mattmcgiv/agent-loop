@@ -8,6 +8,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
+use tracing::warn;
 
 pub fn now_epoch() -> u64 {
     std::time::SystemTime::now()
@@ -48,6 +49,23 @@ impl Drop for FlockGuard {
     }
 }
 
+/// Process-global cooperative-shutdown flag, set by a signal handler
+/// (SIGINT/SIGTERM) so every loop in this process exits between stages,
+/// releasing leases cleanly instead of being killed mid-stage.
+static SHUTDOWN_REQUESTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Request cooperative shutdown of every loop in this process. Only stores to an
+/// atomic, so it is safe to call from a signal-driven context.
+pub fn request_shutdown() {
+    SHUTDOWN_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Whether cooperative shutdown has been requested in this process.
+pub fn shutdown_requested() -> bool {
+    SHUTDOWN_REQUESTED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 /// Persistent, lock-guarded task queue backing the scheduler.
 #[derive(Clone)]
 pub struct QueueStore {
@@ -74,7 +92,7 @@ impl QueueStore {
     }
 
     pub fn stop_requested(&self) -> bool {
-        self.stop_path.exists()
+        shutdown_requested() || self.stop_path.exists()
     }
 
     // ---- unlocked primitives (caller must hold the flock) ----
@@ -90,24 +108,31 @@ impl QueueStore {
             if line.trim().is_empty() {
                 continue;
             }
-            let task: Task = serde_json::from_str(line)
-                .with_context(|| format!("Failed to parse task line in {:?}: {}", path, line))?;
+            // Skip-and-warn on malformed rows so one bad line can't wedge every
+            // locked queue operation; keep the well-formed rows flowing.
+            let task: Task = match serde_json::from_str(line) {
+                Ok(task) => task,
+                Err(e) => {
+                    warn!("skipping malformed task line in {:?}: {e}: {}", path, line);
+                    continue;
+                }
+            };
+            if task.id.is_empty() {
+                warn!("skipping task line with empty id in {:?}: {}", path, line);
+                continue;
+            }
             rows.push(task);
         }
         Ok(rows)
     }
 
     fn write_tasks_unlocked(&self, tasks: &[Task]) -> Result<()> {
-        let tmp = self.tasks_path.with_extension("jsonl.tmp");
         let mut body = String::new();
         for task in tasks {
             body.push_str(&serde_json::to_string(task)?);
             body.push('\n');
         }
-        fs::write(&tmp, body).with_context(|| format!("Failed to write {:?}", tmp))?;
-        fs::rename(&tmp, &self.tasks_path)
-            .with_context(|| format!("Failed to replace {:?}", self.tasks_path))?;
-        Ok(())
+        write_atomic(&self.tasks_path, body.as_bytes())
     }
 
     fn append_done_unlocked(&self, task: &Task) -> Result<()> {
@@ -119,6 +144,11 @@ impl QueueStore {
             .open(&self.done_path)
             .with_context(|| format!("Failed to open {:?}", self.done_path))?;
         f.write_all(line.as_bytes())?;
+        // Durably persist the appended row before the caller drops the lock or
+        // mutates tasks.jsonl, so a crash can't lose a completed task.
+        f.flush()?;
+        f.sync_all()
+            .with_context(|| format!("Failed to fsync {:?}", self.done_path))?;
         Ok(())
     }
 
@@ -130,9 +160,10 @@ impl QueueStore {
     }
 
     fn write_scheduler_unlocked(&self, state: &HashMap<String, String>) -> Result<()> {
-        fs::write(&self.scheduler_path, serde_json::to_string_pretty(state)?)
-            .with_context(|| format!("Failed to write {:?}", self.scheduler_path))?;
-        Ok(())
+        write_atomic(
+            &self.scheduler_path,
+            serde_json::to_string_pretty(state)?.as_bytes(),
+        )
     }
 
     // ---- locked public API ----
@@ -188,6 +219,13 @@ impl QueueStore {
                 *counts.entry(primary.clone()).or_insert(0) += 1;
                 last = Some(primary.clone());
                 task.primary_agent = Some(primary);
+            } else if task.review_agent.is_none() {
+                // Pre-tagged primary but no reviewer would wedge the batch once
+                // the task reaches needs_review (no eligible review agent). Pick
+                // a reviewer for the existing primary.
+                if let Some(primary) = task.primary_agent.clone() {
+                    task.review_agent = Some(review_agent_for(engines, &primary));
+                }
             }
             task.batch_id = Some(batch_id.to_string());
             selected.push(task.clone());
@@ -251,19 +289,28 @@ impl QueueStore {
         Ok(claimed)
     }
 
-    /// Apply `f` to the task with `id` and persist.
-    pub fn update_task<F: FnOnce(&mut Task)>(&self, id: &str, f: F) -> Result<()> {
+    /// Apply `f` to the task with `id` and persist. Returns `true` when a task
+    /// with `id` was found and updated, `false` when no such task exists.
+    pub fn update_task<F: FnOnce(&mut Task)>(&self, id: &str, f: F) -> Result<bool> {
         let _g = FlockGuard::acquire(&self.lock_path)?;
         let mut tasks = Self::read_jsonl(&self.tasks_path)?;
         if let Some(task) = tasks.iter_mut().find(|t| t.id == id) {
             f(task);
             self.write_tasks_unlocked(&tasks)?;
+            Ok(true)
+        } else {
+            Ok(false)
         }
-        Ok(())
     }
 
     /// Move a task out of the queue into done.jsonl with a terminal status.
-    pub fn complete_done<F: FnOnce(&mut Task)>(&self, id: &str, status: &str, f: F) -> Result<()> {
+    /// Returns `true` when the task was found and moved.
+    pub fn complete_done<F: FnOnce(&mut Task)>(
+        &self,
+        id: &str,
+        status: &str,
+        f: F,
+    ) -> Result<bool> {
         let _g = FlockGuard::acquire(&self.lock_path)?;
         let tasks = Self::read_jsonl(&self.tasks_path)?;
         let mut remaining = Vec::with_capacity(tasks.len());
@@ -283,14 +330,18 @@ impl QueueStore {
                 remaining.push(task);
             }
         }
+        let Some(task) = completed else {
+            return Ok(false);
+        };
+        // Durably append to done.jsonl FIRST; only after it is fsynced do we drop
+        // the task from tasks.jsonl. A crash in between leaves the task in both
+        // files (recoverable) rather than losing it entirely.
+        self.append_done_unlocked(&task)?;
         self.write_tasks_unlocked(&remaining)?;
-        if let Some(task) = completed {
-            self.append_done_unlocked(&task)?;
-        }
-        Ok(())
+        Ok(true)
     }
 
-    pub fn fail_task(&self, id: &str, reason: &str) -> Result<()> {
+    pub fn fail_task(&self, id: &str, reason: &str) -> Result<bool> {
         let reason = truncate(reason, 4000);
         self.update_task(id, |t| {
             t.status = STATUS_FAILED.to_string();
@@ -301,7 +352,7 @@ impl QueueStore {
         })
     }
 
-    pub fn block_task(&self, id: &str, reason: &str) -> Result<()> {
+    pub fn block_task(&self, id: &str, reason: &str) -> Result<bool> {
         let reason = truncate(reason, 4000);
         self.update_task(id, |t| {
             t.status = STATUS_BLOCKED.to_string();
@@ -329,12 +380,42 @@ impl QueueStore {
     }
 }
 
+/// Durably replace `path` with `bytes`: write a sibling temp file, fsync it,
+/// atomically rename over `path`, then fsync the parent directory so the rename
+/// itself survives a crash.
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let tmp = path.with_extension("tmp");
+    {
+        let mut f =
+            fs::File::create(&tmp).with_context(|| format!("Failed to create {:?}", tmp))?;
+        f.write_all(bytes)
+            .with_context(|| format!("Failed to write {:?}", tmp))?;
+        f.flush()?;
+        f.sync_all()
+            .with_context(|| format!("Failed to fsync {:?}", tmp))?;
+    }
+    fs::rename(&tmp, path).with_context(|| format!("Failed to replace {:?}", path))?;
+    if let Some(parent) = path.parent() {
+        // Best-effort: fsync the directory so the rename is durable. Not all
+        // platforms allow opening a dir for this; ignore those errors.
+        if let Ok(dir) = fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+    Ok(())
+}
+
 fn truncate(s: &str, max: usize) -> String {
     if s.len() <= max {
-        s.to_string()
-    } else {
-        s[s.len() - max..].to_string()
+        return s.to_string();
     }
+    // Keep the trailing `max` bytes, but snap the start forward to a char
+    // boundary so we never slice through a multibyte UTF-8 sequence.
+    let mut start = s.len() - max;
+    while start < s.len() && !s.is_char_boundary(start) {
+        start += 1;
+    }
+    s[start..].to_string()
 }
 
 // ---- pure scheduler logic (unit tested) ----
@@ -576,6 +657,82 @@ mod tests {
         assert_eq!(done[0].id, id);
         let tasks = store.load_tasks().unwrap();
         assert!(tasks.iter().all(|t| t.id != id)); // moved out of the queue
+    }
+
+    #[test]
+    fn truncate_snaps_to_char_boundary_without_panicking() {
+        // "€" is 3 bytes in UTF-8; a naive `s[s.len()-max..]` would slice
+        // through a multibyte sequence and panic.
+        let s = "€".repeat(10);
+        let out = truncate(&s, 4);
+        assert!(out.len() <= 4);
+        assert!(out.chars().all(|c| c == '€')); // never a broken char
+        // Short inputs pass through untouched.
+        assert_eq!(truncate("hi", 4000), "hi");
+    }
+
+    #[test]
+    fn update_task_reports_whether_found() {
+        let store = temp_store();
+        store
+            .write_tasks_with_lock(&[task("t1", STATUS_QUEUED)])
+            .unwrap();
+        assert!(store.update_task("t1", |t| t.passes = 1).unwrap());
+        assert!(!store.update_task("missing", |t| t.passes = 9).unwrap());
+    }
+
+    #[test]
+    fn complete_done_reports_whether_found_and_persists_done_first() {
+        let store = temp_store();
+        store
+            .write_tasks_with_lock(&[task("t1", STATUS_QUEUED)])
+            .unwrap();
+        // Absent id -> false, nothing moved.
+        assert!(
+            !store
+                .complete_done("missing", STATUS_DONE_CONST, |_| {})
+                .unwrap()
+        );
+        assert!(store.load_done().unwrap().is_empty());
+        // Present id -> true, row appears in done and leaves tasks.
+        assert!(
+            store
+                .complete_done("t1", STATUS_DONE_CONST, |_| {})
+                .unwrap()
+        );
+        let done = store.load_done().unwrap();
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].id, "t1");
+        assert!(store.load_tasks().unwrap().iter().all(|t| t.id != "t1"));
+    }
+
+    #[test]
+    fn read_jsonl_skips_malformed_lines() {
+        let store = temp_store();
+        let good = serde_json::to_string(&task("t1", STATUS_QUEUED)).unwrap();
+        std::fs::write(
+            &store.tasks_path,
+            format!("{good}\nnot json at all\n{{\"id\":\"\"}}\n"),
+        )
+        .unwrap();
+        let tasks = store.load_tasks().unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].id, "t1");
+    }
+
+    #[test]
+    fn assign_batch_sets_reviewer_for_pretagged_primary() {
+        let store = temp_store();
+        let engines = vec!["codex".to_string(), "claude".to_string()];
+        let mut pre = task("t1", STATUS_QUEUED);
+        pre.primary_agent = Some("codex".to_string()); // pre-tagged, no reviewer
+        store.write_tasks_with_lock(&[pre]).unwrap();
+
+        let selected = store.assign_batch(&engines, 5, "b1").unwrap();
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].primary_agent.as_deref(), Some("codex"));
+        // A reviewer must be assigned so the task is claimable at needs_review.
+        assert_eq!(selected[0].review_agent.as_deref(), Some("claude"));
     }
 
     const STATUS_DONE_CONST: &str = crate::state::STATUS_DONE;

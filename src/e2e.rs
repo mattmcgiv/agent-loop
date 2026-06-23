@@ -3,8 +3,8 @@ use crate::config::AgentLoopConfig;
 use crate::container::Container;
 use crate::implement;
 use crate::queue::QueueStore;
-use crate::state::Task;
-use crate::workspace::Workspace;
+use crate::state::{STATUS_DONE_RED_BASELINE, Task};
+use crate::workspace::{Workspace, remove_worktree, resolve_repo_within};
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -21,6 +21,10 @@ pub(crate) struct E2eTaskResult {
     task_id: String,
     passes_attempted: usize,
     final_green: bool,
+    /// The task completed as `done_red_baseline`: its check was already red
+    /// before e2e ran, so a red e2e result is the *expected* outcome and must
+    /// not be counted as a validation failure.
+    expected_red: bool,
     fixes_applied: usize,
     error: Option<String>,
 }
@@ -56,26 +60,53 @@ pub async fn run_e2e_loop(
     let workspace_dir = Arc::new(workspace_dir.to_path_buf());
 
     let workers = workers.max(1);
-    let mut handles = Vec::new();
-    for _ in 0..workers {
+    // The workers shell out to git/agents and join std threads, all blocking;
+    // run the whole fan-out/join on a blocking pool thread so we never wedge a
+    // tokio worker on `JoinHandle::join`.
+    let worker_panicked = {
         let results = Arc::clone(&results);
         let task_queue = Arc::clone(&task_queue);
         let config = Arc::clone(&config);
         let workspace_dir = Arc::clone(&workspace_dir);
-        handles.push(std::thread::spawn(move || {
-            e2e_worker(task_queue, results, config, passes, &workspace_dir);
-        }));
-    }
-    for h in handles {
-        let _ = h.join();
-    }
+        tokio::task::spawn_blocking(move || {
+            let mut handles = Vec::new();
+            for _ in 0..workers {
+                let results = Arc::clone(&results);
+                let task_queue = Arc::clone(&task_queue);
+                let config = Arc::clone(&config);
+                let workspace_dir = Arc::clone(&workspace_dir);
+                handles.push(std::thread::spawn(move || {
+                    e2e_worker(task_queue, results, config, passes, &workspace_dir);
+                }));
+            }
+            // A worker thread panic would otherwise drop its in-flight task
+            // silently and let the loop report success. Surface it instead.
+            let mut panicked = false;
+            for h in handles {
+                if h.join().is_err() {
+                    panicked = true;
+                }
+            }
+            panicked
+        })
+        .await
+        .context("e2e worker pool panicked")?
+    };
 
     let results = results.lock().unwrap().clone();
     write_e2e_summary(&workspace_dir, &results)?;
 
-    let failures = results.iter().filter(|r| !r.final_green).count();
+    // An expected-red (done_red_baseline) task that stays red is NOT a failure:
+    // its check was already red before e2e ran, so red is the intended outcome.
+    let failures = results
+        .iter()
+        .filter(|r| !r.final_green && !r.expected_red)
+        .count();
     if failures > 0 {
         anyhow::bail!("{} task(s) failed e2e validation", failures);
+    }
+    if worker_panicked {
+        anyhow::bail!("an e2e worker panicked; results may be incomplete");
     }
     Ok(())
 }
@@ -97,7 +128,23 @@ fn e2e_worker(
         };
 
         info!("E2E worker: validating task {}", task.id);
-        let result = validate_one_task(&task, &config, passes, workspace_dir);
+        // Catch a panic in the per-task work so it is recorded as a FAILED
+        // result rather than dropping the task (and poisoning the shared
+        // results mutex, which would let the loop report success).
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            validate_one_task(&task, &config, passes, workspace_dir)
+        }))
+        .unwrap_or_else(|_| {
+            warn!("E2E worker: validating task {} panicked", task.id);
+            E2eTaskResult {
+                task_id: task.id.clone(),
+                passes_attempted: 0,
+                final_green: false,
+                expected_red: task.status == STATUS_DONE_RED_BASELINE,
+                fixes_applied: 0,
+                error: Some("validation panicked".to_string()),
+            }
+        });
         results.lock().unwrap().push(result);
     }
 }
@@ -108,6 +155,10 @@ fn validate_one_task(
     passes: usize,
     workspace_dir: &Path,
 ) -> E2eTaskResult {
+    // A `done_red_baseline` task was already red before e2e ran; a red e2e
+    // result is the expected, intended outcome and must not be counted as a
+    // validation failure.
+    let expected_red = task.status == STATUS_DONE_RED_BASELINE;
     let run_id = match &task.run_id {
         Some(id) => id.clone(),
         None => {
@@ -115,6 +166,7 @@ fn validate_one_task(
                 task_id: task.id.clone(),
                 passes_attempted: 0,
                 final_green: false,
+                expected_red,
                 fixes_applied: 0,
                 error: Some("task has no run_id".to_string()),
             };
@@ -128,22 +180,36 @@ fn validate_one_task(
     let (run_dir, repo_worktrees, agent_cwd) =
         implement::compute_paths(workspace_dir, task, &run_id);
 
-    // Ensure worktrees exist on disk; recreate any that are missing.
-    if let Err(e) = ensure_worktrees_exist(&workspace, task, &run_id, &repo_worktrees) {
-        return E2eTaskResult {
-            task_id: task.id.clone(),
-            passes_attempted: 0,
-            final_green: false,
-            fixes_applied: 0,
-            error: Some(format!("Failed to reconstruct worktrees: {e:#}")),
-        };
-    }
+    // Ensure worktrees exist on disk; recreate any that are missing. The ones we
+    // recreate are throwaway recovery checkouts (the deliverable's own worktree
+    // already existed and is excluded), so we tear them down once validation is
+    // done — keeping their deliverable branch intact (branch = None).
+    let recreated = match ensure_worktrees_exist(&workspace, task, &run_id, &repo_worktrees) {
+        Ok(recreated) => recreated,
+        Err(e) => {
+            return E2eTaskResult {
+                task_id: task.id.clone(),
+                passes_attempted: 0,
+                final_green: false,
+                expected_red,
+                fixes_applied: 0,
+                error: Some(format!("Failed to reconstruct worktrees: {e:#}")),
+            };
+        }
+    };
 
     // Write dev/ helper scripts into every worktree.
     for (_sanitized, worktree) in &repo_worktrees {
         if let Err(e) = container.write_wrappers(worktree, &config.check_cmd) {
             warn!("E2E: failed to write wrappers in {:?}: {e:#}", worktree);
         }
+    }
+    if !repo_worktrees
+        .iter()
+        .any(|(_sanitized, worktree)| worktree == &agent_cwd)
+        && let Err(e) = container.write_wrappers(&agent_cwd, &config.check_cmd)
+    {
+        warn!("E2E: failed to write wrappers in {:?}: {e:#}", agent_cwd);
     }
 
     let worktree_paths: Vec<PathBuf> = repo_worktrees.iter().map(|(_, p)| p.clone()).collect();
@@ -160,6 +226,8 @@ fn validate_one_task(
             &workspace,
             &config.check_cmd,
             &worktree_paths,
+            &agent_cwd,
+            config.check_scope,
             &run_dir,
             &log_name,
         ) {
@@ -190,6 +258,8 @@ fn validate_one_task(
                     &workspace,
                     &config.check_cmd,
                     &worktree_paths,
+                    &agent_cwd,
+                    config.check_scope,
                     &run_dir,
                     &recheck_log,
                 ) {
@@ -219,24 +289,52 @@ fn validate_one_task(
         }
     }
 
+    // Tear down the throwaway recovery checkouts (best-effort). The deliverable
+    // branch is preserved (branch = None) — only the worktree dir is removed.
+    for wt in &recreated {
+        let _ = remove_worktree(&wt.repo_path, &wt.worktree, None);
+    }
+
     E2eTaskResult {
         task_id: task.id.clone(),
         passes_attempted: attempted,
         final_green,
+        expected_red,
         fixes_applied,
         error: None,
     }
 }
 
-/// Make sure each worktree directory exists. If one was cleaned up, recreate
-/// it from the task's branch (the branch was created during the implement
-/// stage and still lives in the main repo).
+/// A worktree e2e recreated from scratch (the on-disk dir was missing), tracked
+/// so the throwaway recovery checkout can be torn down after validation. The
+/// implement deliverable worktrees (which already existed) are never recorded
+/// here and so are never removed. Only the worktree dir is torn down — its
+/// deliverable branch is preserved — so the branch ref is not retained here.
+#[derive(Debug)]
+struct RecreatedWorktree {
+    repo_path: PathBuf,
+    worktree: PathBuf,
+}
+
+/// Reject branch/ref strings that git could interpret as options (so an
+/// adversarial `task.branches` entry like `--foo` can't inject a `git worktree`
+/// flag even before the `--` separator is parsed).
+fn valid_git_ref(reference: &str) -> bool {
+    !reference.is_empty() && !reference.starts_with('-')
+}
+
+/// Make sure each worktree directory exists. If one was cleaned up, recreate it
+/// from the task's branch (the branch was created during the implement stage and
+/// still lives in the main repo). Returns the worktrees that had to be recreated
+/// — these are throwaway recovery checkouts the caller cleans up; worktrees that
+/// already existed (the implement deliverable) are left untouched.
 fn ensure_worktrees_exist(
     workspace: &Workspace,
     task: &Task,
     run_id: &str,
     repo_worktrees: &[(String, PathBuf)],
-) -> Result<()> {
+) -> Result<Vec<RecreatedWorktree>> {
+    let mut recreated = Vec::new();
     for (i, (_sanitized, worktree_path)) in repo_worktrees.iter().enumerate() {
         if worktree_path.exists() {
             continue;
@@ -246,13 +344,27 @@ fn ensure_worktrees_exist(
             let sanitized = Workspace::sanitize_repo(repo);
             format!("agent-loop/{}-{}", run_id, sanitized)
         });
-        let repo_path = workspace.root.join(repo);
+        if !valid_git_ref(&branch) {
+            anyhow::bail!("refusing to use unsafe branch ref '{branch}' for repo '{repo}'");
+        }
+        // Confine the task-supplied repo path to the workspace root before any
+        // git op (rejects absolute paths / `..` traversal, asserts a work tree).
+        let repo_path = resolve_repo_within(&workspace.root, repo)?;
         let worktree_arg = worktree_path.to_str().ok_or_else(|| {
             anyhow::anyhow!("worktree path is not valid UTF-8: {:?}", worktree_path)
         })?;
+        // A stale registration (the dir was deleted out from under git but the
+        // worktree is still recorded) makes a plain `worktree add` fail. Prune
+        // dangling registrations first; `--force` then overrides any that remain.
+        let _ = Command::new("git")
+            .current_dir(&repo_path)
+            .args(["worktree", "prune"])
+            .output();
+        // `--` separates options from the (validated) worktree path and ref so a
+        // path/ref starting with `-` can never be parsed as a flag.
         let output = Command::new("git")
             .current_dir(&repo_path)
-            .args(["worktree", "add", worktree_arg, &branch])
+            .args(["worktree", "add", "--force", "--", worktree_arg, &branch])
             .output()
             .with_context(|| {
                 format!(
@@ -266,8 +378,12 @@ fn ensure_worktrees_exist(
                 String::from_utf8_lossy(&output.stderr).trim()
             );
         }
+        recreated.push(RecreatedWorktree {
+            repo_path,
+            worktree: worktree_path.clone(),
+        });
     }
-    Ok(())
+    Ok(recreated)
 }
 
 /// Invoke the first configured agent engine to triage and fix a failing e2e
@@ -456,6 +572,7 @@ mod tests {
             agent_engines,
             container_engine: "container".to_string(),
             check_cmd: check_cmd.to_string(),
+            check_scope: crate::config::CheckScope::EachRepo,
             deepseek_cmd: None,
         }
     }
@@ -488,10 +605,25 @@ mod tests {
             &git,
             r#"#!/bin/sh
 set -eu
+# resolve_repo_within probes the work tree before any worktree op.
+if [ "$1" = "rev-parse" ] && [ "$2" = "--is-inside-work-tree" ]; then
+  printf "true\n"
+  exit 0
+fi
+if [ "$1" = "worktree" ] && [ "$2" = "prune" ]; then
+  exit 0
+fi
+# `worktree add --force -- <path> <branch>`: skip flags, take the two operands
+# after the `--` separator.
 if [ "$1" = "worktree" ] && [ "$2" = "add" ]; then
-  mkdir -p "$3"
-  printf "gitdir: fake\n" > "$3/.git"
-  printf "%s\n" "$4" > "$3/branch.txt"
+  shift 2
+  while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do shift; done
+  [ "$1" = "--" ] && shift
+  path="$1"
+  branch="$2"
+  mkdir -p "$path"
+  printf "gitdir: fake\n" > "$path/.git"
+  printf "%s\n" "$branch" > "$path/branch.txt"
   exit 0
 fi
 printf "unexpected git args: %s\n" "$*" >&2
@@ -543,12 +675,23 @@ exit 1
     }
 
     #[test]
+    fn valid_git_ref_rejects_option_like_and_empty_refs() {
+        assert!(valid_git_ref("agent-loop/run-1-root"));
+        assert!(valid_git_ref("main"));
+        // Option-injection vectors must be refused before any git invocation.
+        assert!(!valid_git_ref("--upstream"));
+        assert!(!valid_git_ref("-x"));
+        assert!(!valid_git_ref(""));
+    }
+
+    #[test]
     fn format_summary_produces_complete_markdown_table_and_tally() {
         let results = vec![
             E2eTaskResult {
                 task_id: "a".to_string(),
                 passes_attempted: 3,
                 final_green: true,
+                expected_red: false,
                 fixes_applied: 2,
                 error: None,
             },
@@ -556,6 +699,7 @@ exit 1
                 task_id: "b".to_string(),
                 passes_attempted: 1,
                 final_green: false,
+                expected_red: false,
                 fixes_applied: 0,
                 error: Some("no run_id".to_string()),
             },
@@ -576,6 +720,7 @@ exit 1
             task_id: "c".to_string(),
             passes_attempted: 0,
             final_green: false,
+            expected_red: false,
             fixes_applied: 0,
             error: Some(long.clone()),
         }];
@@ -598,6 +743,7 @@ exit 1
                 task_id: "b".to_string(),
                 passes_attempted: 1,
                 final_green: true,
+                expected_red: false,
                 fixes_applied: 0,
                 error: None,
             },
@@ -605,6 +751,7 @@ exit 1
                 task_id: "a".to_string(),
                 passes_attempted: 1,
                 final_green: true,
+                expected_red: false,
                 fixes_applied: 0,
                 error: None,
             },
@@ -792,12 +939,88 @@ exit 1
         let (_run_dir, repo_worktrees, _agent_cwd) =
             implement::compute_paths(temp.path(), &task, "r-recreate");
 
-        ensure_worktrees_exist(&workspace, &task, "r-recreate", &repo_worktrees).unwrap();
+        let recreated =
+            ensure_worktrees_exist(&workspace, &task, "r-recreate", &repo_worktrees).unwrap();
 
         let wt = temp.join(".agent-loop/runs/r-recreate/root");
         assert!(wt.join(".git").exists());
         let branch = std::fs::read_to_string(wt.join("branch.txt")).unwrap();
         assert_eq!(branch.trim(), "agent-loop/r-recreate-root");
+        // The missing worktree was recreated, so it is reported for teardown.
+        assert_eq!(recreated.len(), 1);
+        assert_eq!(recreated[0].worktree, wt);
+    }
+
+    #[test]
+    fn ensure_worktrees_exist_skips_and_reports_nothing_for_existing_worktree() {
+        let temp = temp_dir("agent-loop-e2e-existing-no-recreate");
+        let mut task = done_task("present");
+        task.run_id = Some("r-present".to_string());
+        // The deliverable worktree already exists, so it must be left untouched
+        // and never reported for teardown (no git invoked at all).
+        let wt = create_existing_worktree(&temp, "r-present");
+        let workspace = Workspace::new(temp.path().to_path_buf());
+        let (_run_dir, repo_worktrees, _agent_cwd) =
+            implement::compute_paths(temp.path(), &task, "r-present");
+
+        let recreated =
+            ensure_worktrees_exist(&workspace, &task, "r-present", &repo_worktrees).unwrap();
+
+        assert!(recreated.is_empty());
+        assert!(wt.join(".git").exists());
+    }
+
+    #[test]
+    fn ensure_worktrees_exist_rejects_option_like_branch() {
+        let temp = temp_dir("agent-loop-e2e-bad-branch");
+        let mut task = done_task("evil");
+        task.run_id = Some("r-evil".to_string());
+        // A branch that looks like a git option must be refused before any git op.
+        task.branches = vec!["--upload-pack=touch pwned".to_string()];
+        let workspace = Workspace::new(temp.path().to_path_buf());
+        let (_run_dir, repo_worktrees, _agent_cwd) =
+            implement::compute_paths(temp.path(), &task, "r-evil");
+
+        let err = ensure_worktrees_exist(&workspace, &task, "r-evil", &repo_worktrees).unwrap_err();
+        assert!(err.to_string().contains("unsafe branch ref"), "got: {err}");
+    }
+
+    #[test]
+    fn red_baseline_task_staying_red_is_not_an_e2e_failure() {
+        // A done_red_baseline task was already red before e2e; a red e2e result
+        // is the intended outcome, so run_e2e_loop must NOT report failure.
+        let temp = temp_dir("agent-loop-e2e-red-baseline");
+        let mut task = done_task("red-baseline");
+        task.status = STATUS_DONE_RED_BASELINE.to_string();
+        task.run_id = Some("r-red".to_string());
+        task.repos = vec![".".to_string()];
+        task.branches = vec!["agent-loop/r-red-root".to_string()];
+
+        // Pre-create the worktree so ensure_worktrees_exist is a no-op (no git).
+        let wt = temp.join(".agent-loop/runs/r-red/root");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(wt.join(".git"), "gitdir: fake\n").unwrap();
+
+        {
+            let done_path = temp.join(".agent-loop/queue/done.jsonl");
+            std::fs::create_dir_all(done_path.parent().unwrap()).unwrap();
+            let mut line = serde_json::to_string(&task).unwrap();
+            line.push('\n');
+            std::fs::write(&done_path, line).unwrap();
+        }
+        // check_cmd always fails; no agents configured so triage is a no-op.
+        let config = e2e_config(vec![], "false");
+        let store = QueueStore::new(temp.path()).unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        // The loop succeeds despite the red check because red is expected here.
+        rt.block_on(run_e2e_loop(&config, &store, 1, 1, temp.path()))
+            .unwrap();
+
+        // The summary still records the task as red (it just isn't counted as a
+        // validation failure).
+        let summary = std::fs::read_to_string(temp.join("e2e_test_results.md")).unwrap();
+        assert!(summary.contains("red-baseline"));
+        assert!(summary.contains("🔴"));
     }
 
     #[test]
@@ -813,13 +1036,7 @@ exit 1
         std::fs::write(wt.join(".git"), "gitdir: fake\n").unwrap();
 
         // check_cmd always fails; no agents configured so triage is a no-op.
-        std::fs::write(
-            temp.join("agent-loop.toml"),
-            "agent_engines = []\ncheck_cmd = \"false\"\n",
-        )
-        .unwrap();
-
-        let config = AgentLoopConfig::load(temp.path()).unwrap();
+        let config = e2e_config(vec![], "false");
         let result = validate_one_task(&task, &config, 3, temp.path());
 
         assert!(!result.final_green);

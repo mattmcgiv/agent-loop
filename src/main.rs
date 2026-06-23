@@ -1,9 +1,9 @@
-use anyhow::Result;
+use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
 use std::env;
 use std::path::PathBuf;
 use std::time::Duration;
-use tracing::{Level, info};
+use tracing::{Level, info, warn};
 use tracing_subscriber::FmtSubscriber;
 
 mod agents;
@@ -75,14 +75,40 @@ enum Commands {
 async fn main() -> Result<()> {
     init_tracing();
     let cli = Cli::parse();
+    spawn_shutdown_listener();
     run_cli(cli, env::current_dir()?).await
+}
+
+/// On SIGINT/SIGTERM, request a cooperative shutdown so the loops exit between
+/// stages (releasing leases) instead of being killed mid-stage. Runs on a
+/// separate runtime task so it fires even while a sync loop blocks a worker.
+fn spawn_shutdown_listener() {
+    tokio::spawn(async {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigint = match signal(SignalKind::interrupt()) {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        let mut sigterm = match signal(SignalKind::terminate()) {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        tokio::select! {
+            _ = sigint.recv() => {}
+            _ = sigterm.recv() => {}
+        }
+        warn!("shutdown signal received; requesting cooperative stop (loops exit between stages)");
+        queue::request_shutdown();
+    });
 }
 
 fn init_tracing() {
     let subscriber = FmtSubscriber::builder()
         .with_max_level(Level::INFO)
         .finish();
-    tracing::subscriber::set_global_default(subscriber).expect("setting default subscriber failed");
+    // Ignore the error when a global subscriber is already set (e.g. when called
+    // a second time from tests): initializing tracing must never panic.
+    let _ = tracing::subscriber::set_global_default(subscriber);
 }
 
 async fn run_cli(cli: Cli, current_dir: PathBuf) -> Result<()> {
@@ -106,6 +132,19 @@ async fn run_cli(cli: Cli, current_dir: PathBuf) -> Result<()> {
                 "Starting implementation loop (max_total={} workers/engine={})",
                 max_total, workers
             );
+            // A lease must outlast the agent timeout: otherwise a stage can run
+            // past its lease, get force-recovered, and be re-claimed and run by a
+            // second worker concurrently. Reject the unsafe combination up front.
+            if *agent_timeout_seconds != 0 && *lease_seconds <= *agent_timeout_seconds {
+                bail!(
+                    "lease_seconds ({lease_seconds}) must exceed agent_timeout_seconds ({agent_timeout_seconds}) so a lease cannot expire while an agent is still running"
+                );
+            }
+            if *agent_timeout_seconds == 0 {
+                warn!(
+                    "agent_timeout_seconds=0 disables the per-agent timeout; with a finite lease_seconds={lease_seconds} a long stage can outlive its lease (terminal writes stay lease-ownership guarded). Consider a finite timeout."
+                );
+            }
             let opts = implement_opts(
                 *workers,
                 *lease_seconds,
@@ -301,6 +340,6 @@ mod tests {
             ))
             .unwrap_err();
 
-        assert!(err.to_string().contains("no agent_engines"));
+        assert!(format!("{err:#}").contains("agent_engines must list at least one engine"));
     }
 }

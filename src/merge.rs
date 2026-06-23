@@ -2,7 +2,7 @@ use crate::agents::{AgentExecutor, Classification, classify_agent_result};
 use crate::config::AgentLoopConfig;
 use crate::queue::QueueStore;
 use crate::state::Task;
-use crate::workspace::Workspace;
+use crate::workspace::{Workspace, remove_worktree, resolve_repo_within};
 use anyhow::{Context, Result};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -66,6 +66,20 @@ struct Session {
     agent_engine: Option<String>,
     agent_timeout: Option<Duration>,
     workers: usize,
+    /// Short token unique to this merge-loop invocation, woven into every
+    /// intermediate merge-branch name so a re-run never collides with leftovers
+    /// from a prior run (which would otherwise make `worktree add -b` fail and
+    /// silently fall back to a parent).
+    run_token: String,
+}
+
+/// An intermediate worktree + the merge branch it carries — both throwaway,
+/// recorded so the tournament can tear them down at the end (keeping only the
+/// final branch, whose ref already pins the winning commit).
+#[derive(Debug, Clone)]
+struct Intermediate {
+    worktree: PathBuf,
+    branch: String,
 }
 
 /// Per-round context handed to each worker thread (owns its data so it can be
@@ -73,9 +87,14 @@ struct Session {
 #[derive(Clone)]
 struct MergeCtx {
     session: Session,
-    repo: String,
     repo_token: String,
+    /// Canonicalized, workspace-confined path to the repo (via
+    /// `resolve_repo_within`) so every worker shells git in a validated dir.
+    repo_path: PathBuf,
     round: usize,
+    /// Worktrees + merge branches created this tournament, collected across
+    /// worker threads so they can be cleaned up once the final branch is set.
+    intermediates: Arc<Mutex<Vec<Intermediate>>>,
 }
 
 /// Outcome of a `git merge` into a freshly created merge branch.
@@ -171,12 +190,19 @@ fn group_by_repo(candidates: Vec<(String, String)>) -> BTreeMap<String, Vec<Stri
     groups
 }
 
-fn merge_branch_name(repo_token: &str, round: usize, idx: usize) -> String {
-    format!("agent-loop/merge-{repo_token}-r{round}-p{idx}")
+fn merge_branch_name(repo_token: &str, run_token: &str, round: usize, idx: usize) -> String {
+    format!("agent-loop/merge-{repo_token}-{run_token}-r{round}-p{idx}")
 }
 
 fn final_branch_name(repo_token: &str) -> String {
     format!("agent-loop/merge-final-{repo_token}")
+}
+
+/// Reject branch/ref strings that git could interpret as options (so an
+/// adversarial `task.branches` entry like `--foo` cannot inject a `git` flag,
+/// even before a `--` separator is parsed). Empty refs are also rejected.
+fn valid_git_ref(reference: &str) -> bool {
+    !reference.is_empty() && !reference.starts_with('-')
 }
 
 fn merge_agent_prompt(check_cmd: &str, conflict: bool, regressions: &[String]) -> String {
@@ -223,14 +249,28 @@ fn worktree_add_branch(
     start_ref: &str,
     worktree: &Path,
 ) -> Result<()> {
+    if !valid_git_ref(new_branch) || !valid_git_ref(start_ref) {
+        anyhow::bail!("refusing unsafe ref(s): new_branch '{new_branch}', start_ref '{start_ref}'");
+    }
     if let Some(parent) = worktree.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("Failed to create worktree parent {parent:?}"))?;
     }
     let wt = worktree.to_string_lossy();
+    // `--` separates flags from the worktree path and (validated) start ref so a
+    // leading-`-` value can never be parsed as an option. `-b <new_branch>` must
+    // precede `--`; the branch name is validated above.
     let out = run_git(
         repo_path,
-        &["worktree", "add", "-b", new_branch, wt.as_ref(), start_ref],
+        &[
+            "worktree",
+            "add",
+            "-b",
+            new_branch,
+            "--",
+            wt.as_ref(),
+            start_ref,
+        ],
     )?;
     if !out.status.success() {
         anyhow::bail!(
@@ -244,14 +284,18 @@ fn worktree_add_branch(
 /// `git worktree add --detach <worktree> <start_ref>` — a throwaway checkout for
 /// measuring a branch's baseline without locking its branch ref.
 fn worktree_add_detached(repo_path: &Path, start_ref: &str, worktree: &Path) -> Result<()> {
+    if !valid_git_ref(start_ref) {
+        anyhow::bail!("refusing unsafe start ref '{start_ref}'");
+    }
     if let Some(parent) = worktree.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("Failed to create worktree parent {parent:?}"))?;
     }
     let wt = worktree.to_string_lossy();
+    // `--` separates flags from the worktree path and (validated) start ref.
     let out = run_git(
         repo_path,
-        &["worktree", "add", "--detach", wt.as_ref(), start_ref],
+        &["worktree", "add", "--detach", "--", wt.as_ref(), start_ref],
     )?;
     if !out.status.success() {
         anyhow::bail!(
@@ -281,8 +325,12 @@ fn worktree_dirty(worktree: &Path) -> Result<bool> {
 /// left a merge in progress is a conflict; any other failure (e.g. unrelated
 /// histories) is an error.
 fn git_merge(worktree: &Path, b_branch: &str) -> Result<MergeOutcome> {
+    if !valid_git_ref(b_branch) {
+        anyhow::bail!("refusing to merge unsafe ref '{b_branch}'");
+    }
     let mut args: Vec<&str> = GIT_ID.to_vec();
-    args.extend(["merge", "--no-edit", b_branch]);
+    // `--` terminates options before the (validated) branch to merge.
+    args.extend(["merge", "--no-edit", "--", b_branch]);
     let out = run_git(worktree, &args)?;
     if out.status.success() {
         return Ok(MergeOutcome::Clean);
@@ -328,8 +376,12 @@ fn commit_resolution(worktree: &Path) -> Result<bool> {
 }
 
 fn set_final_branch(repo_path: &Path, repo_token: &str, winner_branch: &str) -> Result<String> {
+    if !valid_git_ref(winner_branch) {
+        anyhow::bail!("refusing to point final branch at unsafe ref '{winner_branch}'");
+    }
     let name = final_branch_name(repo_token);
-    let out = run_git(repo_path, &["branch", "-f", &name, winner_branch])?;
+    // `--` terminates options before the branch name and (validated) start ref.
+    let out = run_git(repo_path, &["branch", "-f", "--", &name, winner_branch])?;
     if !out.status.success() {
         anyhow::bail!("git branch -f {name} failed: {}", stderr_of(&out));
     }
@@ -361,6 +413,11 @@ pub async fn run_merge_loop(
     std::fs::create_dir_all(&run_dir)
         .with_context(|| format!("Failed to create merge run dir {run_dir:?}"))?;
 
+    // A short, ref-safe token unique to this invocation. Woven into every
+    // intermediate merge-branch name so a re-run cannot collide with a prior
+    // run's leftover `agent-loop/merge-*` refs.
+    let run_token = run_id.split('-').next().unwrap_or("run").to_string();
+
     let session = Session {
         workspace: Arc::new(Workspace::new(workspace_dir.to_path_buf())),
         check_cmd: config.check_cmd.clone(),
@@ -368,6 +425,7 @@ pub async fn run_merge_loop(
         agent_engine: config.agent_engines.first().cloned(),
         agent_timeout: Some(MERGE_AGENT_TIMEOUT),
         workers: workers.max(1),
+        run_token,
     };
 
     let mut finals = Vec::new();
@@ -394,20 +452,33 @@ fn run_repo_tournament(
     branches: &[String],
 ) -> Result<Option<String>> {
     let repo_token = Workspace::sanitize_repo(repo);
-    let repo_path = session.workspace.root.join(repo);
+    // Confine the task-supplied repo path to the workspace root before any git
+    // op (rejects absolute paths / `..` traversal, asserts a work tree), and use
+    // the canonicalized path everywhere downstream.
+    let repo_path = resolve_repo_within(&session.workspace.root, repo)?;
+
+    // Throwaway baseline checkouts (detached, no branch) and intermediate merge
+    // worktrees+branches, both torn down before we return. The final branch's
+    // ref pins the winning commit, so deleting the intermediate branches is safe.
+    let mut baseline_worktrees: Vec<PathBuf> = Vec::new();
+    let intermediates: Arc<Mutex<Vec<Intermediate>>> = Arc::new(Mutex::new(Vec::new()));
 
     let mut candidates = Vec::new();
     for (i, branch) in branches.iter().enumerate() {
         let worktree = session.run_dir.join(format!("{repo_token}-baseline-{i}"));
         match baseline_signature(session, &repo_path, branch, &worktree) {
-            Ok(signature) => candidates.push(Candidate {
-                branch: branch.clone(),
-                signature,
-            }),
+            Ok(signature) => {
+                baseline_worktrees.push(worktree);
+                candidates.push(Candidate {
+                    branch: branch.clone(),
+                    signature,
+                });
+            }
             Err(e) => warn!("merge: skipping branch {branch} (baseline failed): {e:#}"),
         }
     }
     if candidates.is_empty() {
+        cleanup_intermediates(&repo_path, &baseline_worktrees, &intermediates);
         return Ok(None);
     }
 
@@ -416,9 +487,10 @@ fn run_repo_tournament(
         let (pairs, bye) = pair_round(candidates);
         let ctx = MergeCtx {
             session: session.clone(),
-            repo: repo.to_string(),
             repo_token: repo_token.clone(),
+            repo_path: repo_path.clone(),
             round,
+            intermediates: Arc::clone(&intermediates),
         };
         let mut winners = run_pairings(&ctx, pairs);
         if let Some(bye) = bye {
@@ -426,6 +498,7 @@ fn run_repo_tournament(
         }
         if winners.is_empty() {
             warn!("merge: round {round} for repo {repo} produced no winners");
+            cleanup_intermediates(&repo_path, &baseline_worktrees, &intermediates);
             return Ok(None);
         }
         info!(
@@ -436,13 +509,43 @@ fn run_repo_tournament(
         round += 1;
     }
 
-    match candidates.into_iter().next() {
-        Some(winner) => {
-            let name = set_final_branch(&repo_path, &repo_token, &winner.branch)?;
+    let result = match candidates.into_iter().next() {
+        Some(winner) => set_final_branch(&repo_path, &repo_token, &winner.branch).map(|name| {
             info!("merge: repo {repo} final {name} <- {}", winner.branch);
-            Ok(Some(name))
-        }
+            Some(name)
+        }),
         None => Ok(None),
+    };
+    // The final branch now holds its own ref to the winning commit; every
+    // intermediate worktree/branch (winners included) is throwaway from here.
+    // Always run cleanup, even when set_final_branch errored, so nothing leaks.
+    cleanup_intermediates(&repo_path, &baseline_worktrees, &intermediates);
+    result
+}
+
+/// Tear down every throwaway worktree this tournament created: the detached
+/// baseline checkouts (worktree only — they carry no branch) and the
+/// intermediate merge worktrees plus their `agent-loop/merge-*` branches. The
+/// final branch already pins the winning commit, so dropping the intermediate
+/// branches is safe. Best-effort via `remove_worktree` (never errors).
+fn cleanup_intermediates(
+    repo_path: &Path,
+    baseline_worktrees: &[PathBuf],
+    intermediates: &Arc<Mutex<Vec<Intermediate>>>,
+) {
+    for worktree in baseline_worktrees {
+        let _ = remove_worktree(repo_path, worktree, None);
+    }
+    let drained: Vec<Intermediate> = {
+        // A worker panic could poison this lock; cleanup is best-effort, so
+        // recover the inner Vec rather than panicking and leaking worktrees.
+        let mut guard = intermediates
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        std::mem::take(&mut *guard)
+    };
+    for item in drained {
+        let _ = remove_worktree(repo_path, &item.worktree, Some(&item.branch));
     }
 }
 
@@ -481,10 +584,21 @@ fn run_pairings(ctx: &MergeCtx, pairs: Vec<(Candidate, Candidate)>) -> Vec<Candi
                     q.pop_front()
                 };
                 let Some((idx, (a, b))) = next else { break };
-                let winner = match merge_pair(&ctx, idx, &a, &b) {
-                    Ok(c) => c,
-                    Err(e) => {
+                // A merge worker that *panics* (rather than returning Err) must
+                // not silently drop this candidate — that could zero out a whole
+                // round. Catch the unwind and carry the stronger parent forward,
+                // identically to the Err path.
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    merge_pair(&ctx, idx, &a, &b)
+                }));
+                let winner = match outcome {
+                    Ok(Ok(c)) => c,
+                    Ok(Err(e)) => {
                         warn!("merge: pairing {idx} failed ({e:#}); carrying stronger parent");
+                        stronger(&a, &b).clone()
+                    }
+                    Err(_) => {
+                        warn!("merge: pairing {idx} panicked; carrying stronger parent");
                         stronger(&a, &b).clone()
                     }
                 };
@@ -509,14 +623,23 @@ fn run_pairings(ctx: &MergeCtx, pairs: Vec<(Candidate, Candidate)>) -> Vec<Candi
 /// only the new problems. Returns the winning candidate, or an error if the
 /// merge can't be salvaged.
 fn merge_pair(ctx: &MergeCtx, idx: usize, a: &Candidate, b: &Candidate) -> Result<Candidate> {
-    let merge_branch = merge_branch_name(&ctx.repo_token, ctx.round, idx);
+    let merge_branch = merge_branch_name(&ctx.repo_token, &ctx.session.run_token, ctx.round, idx);
     let worktree = ctx
         .session
         .run_dir
         .join(format!("{}-r{}-p{}", ctx.repo_token, ctx.round, idx));
-    let repo_path = ctx.session.workspace.root.join(&ctx.repo);
+    let repo_path = &ctx.repo_path;
 
-    worktree_add_branch(&repo_path, &merge_branch, &a.branch, &worktree)?;
+    worktree_add_branch(repo_path, &merge_branch, &a.branch, &worktree)?;
+    // Record the worktree+branch the moment they exist so the tournament can
+    // tear them down later, even if this pairing later errors out.
+    ctx.intermediates
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push(Intermediate {
+            worktree: worktree.clone(),
+            branch: merge_branch.clone(),
+        });
     let conflict = matches!(git_merge(&worktree, &b.branch)?, MergeOutcome::Conflict);
 
     let merged = gate_signature(ctx, &worktree)?;
@@ -745,13 +868,33 @@ mod tests {
     #[test]
     fn branch_names_are_ref_safe_and_descriptive() {
         assert_eq!(
-            merge_branch_name("root", 2, 5),
-            "agent-loop/merge-root-r2-p5"
+            merge_branch_name("root", "abc123", 2, 5),
+            "agent-loop/merge-root-abc123-r2-p5"
         );
         assert_eq!(
             final_branch_name("services-api"),
             "agent-loop/merge-final-services-api"
         );
+    }
+
+    #[test]
+    fn merge_branch_names_are_unique_per_run_token() {
+        // Two distinct run tokens for the same repo/round/pairing must not
+        // collide, so a re-run never reuses a prior run's leftover refs.
+        let first = merge_branch_name("repo", "run1tok", 1, 0);
+        let second = merge_branch_name("repo", "run2tok", 1, 0);
+        assert_ne!(first, second);
+        assert!(first.contains("run1tok"));
+        assert!(second.contains("run2tok"));
+    }
+
+    #[test]
+    fn valid_git_ref_rejects_option_like_and_empty_refs() {
+        assert!(valid_git_ref("agent-loop/run1-repo"));
+        assert!(valid_git_ref("main"));
+        assert!(!valid_git_ref("--upload-pack=evil"));
+        assert!(!valid_git_ref("-x"));
+        assert!(!valid_git_ref(""));
     }
 
     #[test]
@@ -828,6 +971,7 @@ mod tests {
             agent_engines: vec![engine.to_string()],
             container_engine: "container".to_string(),
             check_cmd: check_cmd.to_string(),
+            check_scope: crate::config::CheckScope::EachRepo,
             deepseek_cmd: None,
         }
     }
@@ -1264,5 +1408,192 @@ mod tests {
             files_b.contains("b1.txt") && files_b.contains("b2.txt"),
             "repo2 final missing contributions: {files_b}"
         );
+    }
+
+    /// A green check command whose OUTPUT mentions tests and would, pre-fix,
+    /// have populated a failure signature via line-scraping even though the
+    /// check passed (exit 0). The workspace fix makes `check_failure_lines`
+    /// empty on green, so the merge of two all-green branches must yield ZERO
+    /// new regressions — no agent, no resolution commit.
+    const GREEN_TESTY_CHECK: &str = "echo 'running 2 tests'; echo 'test result: ok. 2 passed'; \
+         exit 0";
+
+    #[test]
+    fn merging_two_all_green_test_adding_branches_has_zero_regressions() {
+        let _env_lock = crate::test_utils::env_lock();
+        let temp = temp_dir("agent-loop-merge-green-tests");
+        let repo = temp.join("repo");
+        let base = init_repo(&repo);
+        // Each branch adds a *new test file* on disjoint paths: the merge is
+        // clean and the gate is green for both parents and the merge.
+        branch_with(
+            &repo,
+            &base,
+            "agent-loop/run1-repo",
+            "test_a.txt",
+            "test_a\n",
+        );
+        branch_with(
+            &repo,
+            &base,
+            "agent-loop/run2-repo",
+            "test_b.txt",
+            "test_b\n",
+        );
+
+        let store = QueueStore::new(temp.path()).unwrap();
+        write_done_tasks(
+            temp.path(),
+            &[
+                done_task("t1", "agent-loop/run1-repo"),
+                done_task("t2", "agent-loop/run2-repo"),
+            ],
+        )
+        .unwrap();
+
+        // Engine is "unused": if the green check ever produced a phantom
+        // regression, `needs_agent` would fire and try to run this engine,
+        // which would fail the pairing — instead both contributions land.
+        run_merge_blocking(
+            &config_with_check("unused", GREEN_TESTY_CHECK),
+            &store,
+            1,
+            temp.path(),
+        );
+
+        let files = git_ok(
+            &repo,
+            &[
+                "ls-tree",
+                "-r",
+                "--name-only",
+                "agent-loop/merge-final-repo",
+            ],
+        );
+        assert!(
+            files.contains("test_a.txt"),
+            "missing test_a.txt in {files}"
+        );
+        assert!(
+            files.contains("test_b.txt"),
+            "missing test_b.txt in {files}"
+        );
+        // No regression was detected, so no agent ran and no resolution commit
+        // was created on top of the clean merge.
+        let log = git_ok(&repo, &["log", "--oneline", "agent-loop/merge-final-repo"]);
+        assert!(
+            !log.contains("agent-loop merge resolution"),
+            "a green merge must not trigger a resolution commit: {log}"
+        );
+    }
+
+    /// List worktrees registered for a repo (one path per line, "worktree ..."
+    /// records) — used to assert the intermediate checkouts were cleaned up.
+    fn worktree_paths(repo: &Path) -> String {
+        git_ok(repo, &["worktree", "list", "--porcelain"])
+    }
+
+    #[test]
+    fn intermediate_worktrees_and_branches_are_cleaned_up() {
+        let _env_lock = crate::test_utils::env_lock();
+        let temp = temp_dir("agent-loop-merge-cleanup");
+        let repo = temp.join("repo");
+        let base = init_repo(&repo);
+        branch_with(&repo, &base, "agent-loop/run1-repo", "a.txt", "A\n");
+        branch_with(&repo, &base, "agent-loop/run2-repo", "b.txt", "B\n");
+
+        let store = QueueStore::new(temp.path()).unwrap();
+        write_done_tasks(
+            temp.path(),
+            &[
+                done_task("t1", "agent-loop/run1-repo"),
+                done_task("t2", "agent-loop/run2-repo"),
+            ],
+        )
+        .unwrap();
+
+        run_merge_blocking(&config_with("unused"), &store, 1, temp.path());
+
+        // The final branch survives, but every throwaway baseline/merge worktree
+        // is gone (only the main worktree remains registered).
+        let worktrees = worktree_paths(&repo);
+        assert!(
+            !worktrees.contains("baseline"),
+            "baseline worktrees should be cleaned up: {worktrees}"
+        );
+        assert!(
+            !worktrees.contains("-r1-p"),
+            "intermediate merge worktrees should be cleaned up: {worktrees}"
+        );
+
+        // No intermediate `agent-loop/merge-<token>-*` branch ref leaks; only the
+        // final branch and the two original result branches remain.
+        let branches = git_ok(&repo, &["branch", "--format=%(refname:short)"]);
+        assert!(
+            branches.contains("agent-loop/merge-final-repo"),
+            "final branch must survive: {branches}"
+        );
+        assert!(
+            !branches
+                .lines()
+                .any(|b| b.starts_with("agent-loop/merge-")
+                    && !b.starts_with("agent-loop/merge-final-")),
+            "intermediate merge branches must be deleted: {branches}"
+        );
+    }
+
+    #[test]
+    fn second_merge_run_still_merges_despite_prior_leftovers() {
+        let _env_lock = crate::test_utils::env_lock();
+        let temp = temp_dir("agent-loop-merge-rerun");
+        let repo = temp.join("repo");
+        let base = init_repo(&repo);
+        branch_with(&repo, &base, "agent-loop/run1-repo", "a.txt", "A\n");
+        branch_with(&repo, &base, "agent-loop/run2-repo", "b.txt", "B\n");
+
+        let store = QueueStore::new(temp.path()).unwrap();
+        write_done_tasks(
+            temp.path(),
+            &[
+                done_task("t1", "agent-loop/run1-repo"),
+                done_task("t2", "agent-loop/run2-repo"),
+            ],
+        )
+        .unwrap();
+
+        // First run produces the final branch (and per-run unique intermediates).
+        run_merge_blocking(&config_with("unused"), &store, 1, temp.path());
+        let first = git_ok(&repo, &["rev-parse", "agent-loop/merge-final-repo"]);
+
+        // Second run must ACTUALLY merge again (not silently fall back to a
+        // parent because a deterministic merge-branch name collided). Because
+        // intermediate branch names carry a fresh run token AND prior
+        // intermediates were cleaned up, the merge succeeds again.
+        run_merge_blocking(&config_with("unused"), &store, 1, temp.path());
+        let second = git_ok(&repo, &["rev-parse", "agent-loop/merge-final-repo"]);
+
+        // The re-run's final still carries both contributions (proving it merged,
+        // not fell back to a single parent).
+        let files = git_ok(
+            &repo,
+            &[
+                "ls-tree",
+                "-r",
+                "--name-only",
+                "agent-loop/merge-final-repo",
+            ],
+        );
+        assert!(files.contains("a.txt"), "missing a.txt in {files}");
+        assert!(files.contains("b.txt"), "missing b.txt in {files}");
+        // Sanity: both runs produced a real merge commit (a merge has two
+        // parents); a fallback would have a single-parent tip.
+        for sha in [first, second] {
+            let parents = git_ok(&repo, &["rev-list", "--parents", "-n", "1", &sha]);
+            let parent_count = parents.split_whitespace().count() - 1;
+            assert_eq!(
+                parent_count, 2,
+                "final {sha} should be a merge commit (2 parents), got {parent_count}"
+            );
+        }
     }
 }

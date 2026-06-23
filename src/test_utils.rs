@@ -125,5 +125,8 @@ pub(crate) fn prepend_path(path: &Path) -> EnvVarGuard {
 }
 
 pub(crate) fn env_lock() -> MutexGuard<'static, ()> {
-    ENV_LOCK.lock().expect("test env lock poisoned")
+    // Recover from a poisoned lock: if a prior env-serialized test panicked, the
+    // env state is still usable here and we don't want that panic to cascade into
+    // spurious failures of unrelated tests that merely share this lock.
+    ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }

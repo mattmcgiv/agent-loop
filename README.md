@@ -48,11 +48,16 @@ Useful `run-implement` flags: `--max-total`, `--workers` (per engine),
 agent_engines = ["codex", "claude"]   # primary engines (balanced across tasks; the "other" one reviews)
 container_engine = "container"         # container CLI (optional; e.g. "docker")
 check_cmd = "cargo fmt --check && cargo clippy --all-targets --all-features -- -D warnings && cargo test"
+check_scope = "each_repo"              # or "agent_cwd" for one gate over a multi-repo workspace
 # deepseek_cmd = "..."                 # fallback command (defaults to a DeepSeek CLI invocation)
 ```
 
 `check_cmd` is your project's green gate (tests/lint/build). It runs inside each
 task's worktree, and the loop also writes a `dev/check.sh` wrapper that runs it.
+By default, multi-repo tasks run `check_cmd` once per repo worktree. Set
+`check_scope = "agent_cwd"` when the gate must run once from the directory the
+agent sees; for multi-repo tasks this is the run directory containing all repo
+worktrees as sibling directories.
 
 ### Agent commands & local aliases (optional)
 
