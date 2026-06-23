@@ -8,13 +8,13 @@ use crate::state::{
     STATUS_BLOCKED, STATUS_DONE, STATUS_DONE_RED_BASELINE, STATUS_FAILED, STATUS_FIXING,
     STATUS_IMPLEMENTING, STATUS_NEEDS_FIX, STATUS_NEEDS_REVIEW, STATUS_REVIEWING, Task,
 };
-use crate::workspace::Workspace;
+use crate::workspace::{Workspace, remove_worktree, resolve_repo_within};
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 use uuid::Uuid;
 
 /// Runtime knobs for the worker pool.
@@ -34,6 +34,20 @@ enum StageResult {
     Fail { reason: String },
 }
 
+/// The log filename a stage writes for `label`, matching exactly what
+/// `run_stage_with_fallback` emits: the primary engine writes
+/// `<num>-<sanitized-engine>-<stage>.log`, while the deepseek fallback writes
+/// `<num>-deepseek-<stage>-fallback.log`. Sharing this keeps the fix stage's
+/// review-log path in sync with the agent that actually produced it (primary
+/// vs fallback), so it never reads a non-existent log.
+fn stage_log_name(num: &str, label: &str, stage: &str) -> String {
+    if label == "deepseek" {
+        format!("{num}-deepseek-{stage}-fallback.log")
+    } else {
+        format!("{num}-{}-{stage}.log", Workspace::sanitize_repo(label))
+    }
+}
+
 /// Assign a balanced batch, then run a pool of per-engine worker threads that
 /// claim and process pipeline stages until the batch is drained. Returns an
 /// error if any task ends failed or blocked.
@@ -49,7 +63,9 @@ pub fn run_implement_loop(
         anyhow::bail!("no agent_engines configured; nothing to run");
     }
 
-    let batch_id = format!("batch-{}", now_epoch());
+    // Include a per-process UUID so two batches assigned in the same second (or
+    // from different processes) can never collide on batch_id.
+    let batch_id = format!("batch-{}-{}", now_epoch(), Uuid::new_v4());
     let selected = store.assign_batch(&engines, max_total, &batch_id)?;
     info!(
         "batch {} assigned {} task(s) across engines {:?}",
@@ -76,7 +92,6 @@ pub fn run_implement_loop(
             let workspace = workspace.clone();
             let container = container.clone();
             let check_cmd = check_cmd.clone();
-            let check_scope = check_scope;
             let opts = opts.clone();
             let workspace_dir = workspace_dir.clone();
             let batch_id = batch_id.clone();
@@ -201,16 +216,30 @@ fn worker_loop(
                 &workspace_dir,
             ),
             other => {
-                let _ = store.fail_task(
-                    &claimed.id,
-                    &format!("worker claimed unexpected status {other}"),
-                );
+                let reason = format!("worker claimed unexpected status {other}");
+                match store.fail_task(&claimed.id, &reason) {
+                    Ok(false) => warn!(
+                        "{label}: could not fail {} (already requeued/taken): {reason}",
+                        claimed.id
+                    ),
+                    Err(e) => {
+                        error!("{label}: failed to mark {} failed: {e:#}", claimed.id)
+                    }
+                    Ok(true) => {}
+                }
                 continue;
             }
         };
         if let Err(e) = result {
             warn!("{label}: stage error on {}: {e:#}", claimed.id);
-            let _ = store.fail_task(&claimed.id, &format!("{e:#}"));
+            match store.fail_task(&claimed.id, &format!("{e:#}")) {
+                Ok(false) => warn!(
+                    "{label}: could not fail {} (already requeued/taken)",
+                    claimed.id
+                ),
+                Err(fe) => error!("{label}: failed to mark {} failed: {fe:#}", claimed.id),
+                Ok(true) => {}
+            }
         }
     }
 }
@@ -227,6 +256,15 @@ fn run_implement_stage(
     opts: &LoopOpts,
     workspace_dir: &Path,
 ) -> Result<()> {
+    // A previously-recorded run_id means this task already had an implement
+    // attempt that was superseded (its lease went stale and the task was
+    // re-queued). Those worktrees/branches are abandoned dead ends — NOT the
+    // reviewable deliverable — so tear them down before starting fresh to avoid
+    // leaking a worktree + branch per recovery.
+    if let Some(prior_run_id) = task.run_id.as_deref() {
+        remove_prior_attempt(workspace, workspace_dir, task, prior_run_id);
+    }
+
     let run_id = Uuid::new_v4().to_string();
     let run_dir = workspace_dir.join(".agent-loop").join("runs").join(&run_id);
     std::fs::create_dir_all(&run_dir)
@@ -234,13 +272,16 @@ fn run_implement_stage(
 
     let mut branches = Vec::new();
     let mut repo_worktrees: Vec<(String, PathBuf)> = Vec::new();
-    for repo in &task.repos {
+    for (idx, repo) in task.repos.iter().enumerate() {
         let sanitized = Workspace::sanitize_repo(repo);
         let branch = format!("agent-loop/{}-{}", run_id, sanitized);
         let worktree = run_dir.join(&sanitized);
-        workspace
-            .create_worktree(repo, &branch, &worktree)
-            .with_context(|| format!("creating worktree for repo '{}'", repo))?;
+        if let Err(e) = workspace.create_worktree(repo, &branch, &worktree) {
+            // Roll back any sibling worktrees we already created for repos
+            // 0..idx so a later repo's failure doesn't leak them.
+            rollback_created_worktrees(workspace, &task.repos[..idx], &repo_worktrees, &branches);
+            return Err(e).with_context(|| format!("creating worktree for repo '{}'", repo));
+        }
         branches.push(branch);
         repo_worktrees.push((sanitized, worktree));
     }
@@ -289,10 +330,18 @@ fn run_implement_stage(
         &run_dir,
         "01",
         "implement",
+        &worktree_paths,
     ) {
         StageResult::Ok { label } => {
             if !worktrees_changed(workspace, &worktree_paths)? {
                 warn!("implement: {} produced no changes for {}", label, task.id);
+                if lease_stolen(store, task)? {
+                    warn!(
+                        "implement: lease for {} taken over; skipping write",
+                        task.id
+                    );
+                    return Ok(());
+                }
                 store.fail_task(&task.id, "implement stage produced no changes")?;
                 return Ok(());
             }
@@ -306,7 +355,14 @@ fn run_implement_stage(
                 &run_dir,
                 "02-implement-check.log",
             )?;
-            store.update_task(&task.id, move |t| {
+            if lease_stolen(store, task)? {
+                warn!(
+                    "implement: lease for {} taken over; skipping write",
+                    task.id
+                );
+                return Ok(());
+            }
+            let updated = store.update_task(&task.id, move |t| {
                 t.status = STATUS_NEEDS_REVIEW.to_string();
                 t.implementer = Some(label);
                 t.baseline_check_green = Some(baseline_green);
@@ -314,10 +370,21 @@ fn run_implement_stage(
                 t.lease_until = None;
                 t.previous_status = None;
             })?;
-            info!("task {} implemented, -> needs_review", task.id);
+            if updated {
+                info!("task {} implemented, -> needs_review", task.id);
+            } else {
+                warn!(
+                    "implement: task {} absent at write (requeued/taken); skipping",
+                    task.id
+                );
+            }
         }
-        StageResult::Block { reason } => store.block_task(&task.id, &reason)?,
-        StageResult::Fail { reason } => store.fail_task(&task.id, &reason)?,
+        StageResult::Block { reason } => {
+            let _ = store.block_task(&task.id, &reason)?;
+        }
+        StageResult::Fail { reason } => {
+            let _ = store.fail_task(&task.id, &reason)?;
+        }
     }
     Ok(())
 }
@@ -336,19 +403,45 @@ fn run_review_stage(
     let (run_dir, _repo_worktrees, agent_cwd) = compute_paths(workspace_dir, task, &run_id);
 
     let prompt = review_prompt(&agent_cwd.display().to_string(), task);
-    match run_stage_with_fallback(engine, opts, &prompt, &agent_cwd, &run_dir, "03", "review") {
+    // Review is read-only, so there are no worktree changes to reset before a
+    // fallback re-run.
+    match run_stage_with_fallback(
+        engine,
+        opts,
+        &prompt,
+        &agent_cwd,
+        &run_dir,
+        "03",
+        "review",
+        &[],
+    ) {
         StageResult::Ok { label } => {
-            store.update_task(&task.id, move |t| {
+            if lease_stolen(store, task)? {
+                warn!("review: lease for {} taken over; skipping write", task.id);
+                return Ok(());
+            }
+            let updated = store.update_task(&task.id, move |t| {
                 t.status = STATUS_NEEDS_FIX.to_string();
                 t.reviewer = Some(label);
                 t.lease_owner = None;
                 t.lease_until = None;
                 t.previous_status = None;
             })?;
-            info!("task {} reviewed, -> needs_fix", task.id);
+            if updated {
+                info!("task {} reviewed, -> needs_fix", task.id);
+            } else {
+                warn!(
+                    "review: task {} absent at write (requeued/taken); skipping",
+                    task.id
+                );
+            }
         }
-        StageResult::Block { reason } => store.block_task(&task.id, &reason)?,
-        StageResult::Fail { reason } => store.fail_task(&task.id, &reason)?,
+        StageResult::Block { reason } => {
+            let _ = store.block_task(&task.id, &reason)?;
+        }
+        StageResult::Fail { reason } => {
+            let _ = store.fail_task(&task.id, &reason)?;
+        }
     }
     Ok(())
 }
@@ -370,9 +463,13 @@ fn run_fix_stage(
         .ok_or_else(|| anyhow::anyhow!("fix stage for {} has no run_id", task.id))?;
     let (run_dir, repo_worktrees, agent_cwd) = compute_paths(workspace_dir, task, &run_id);
     let worktree_paths: Vec<PathBuf> = repo_worktrees.iter().map(|(_, p)| p.clone()).collect();
-    let review_log = run_dir.join(format!(
-        "03-{}-review.log",
-        Workspace::sanitize_repo(task.reviewer.as_deref().unwrap_or("review"))
+    // Read the review log written by the agent that actually produced it. The
+    // reviewer label is "deepseek" when the review stage fell back, whose log
+    // lives at "03-deepseek-review-fallback.log", not "03-deepseek-review.log".
+    let review_log = run_dir.join(stage_log_name(
+        "03",
+        task.reviewer.as_deref().unwrap_or("review"),
+        "review",
     ));
 
     let prompt = fix_prompt(
@@ -381,8 +478,30 @@ fn run_fix_stage(
         &review_log,
         check_cmd,
     );
-    match run_stage_with_fallback(engine, opts, &prompt, &agent_cwd, &run_dir, "04", "fix") {
+    match run_stage_with_fallback(
+        engine,
+        opts,
+        &prompt,
+        &agent_cwd,
+        &run_dir,
+        "04",
+        "fix",
+        &worktree_paths,
+    ) {
         StageResult::Ok { .. } => {
+            // Real-work gate: an exit-0 fix that left the worktree with no agent
+            // changes at all (the fix never ran / produced nothing, and even the
+            // prior implement changes are gone) is not a reviewable deliverable —
+            // do not complete it as done.
+            if !worktrees_changed(workspace, &worktree_paths)? {
+                warn!("fix: produced no changes for {}", task.id);
+                if lease_stolen(store, task)? {
+                    warn!("fix: lease for {} taken over; skipping write", task.id);
+                    return Ok(());
+                }
+                store.fail_task(&task.id, "fix stage produced no changes")?;
+                return Ok(());
+            }
             capture_diffs(&repo_worktrees, &run_dir, "diff-final");
             let (final_green, fails) = run_gate(
                 workspace,
@@ -393,18 +512,40 @@ fn run_fix_stage(
                 &run_dir,
                 "05-final-check.log",
             )?;
+            if lease_stolen(store, task)? {
+                warn!("fix: lease for {} taken over; skipping write", task.id);
+                return Ok(());
+            }
+            // BY DESIGN: a successful task's worktrees under
+            // `.agent-loop/runs/<run_id>/` and its run logs are intentionally
+            // left in place — they are the user's reviewable deliverable (per the
+            // README) and must never be removed by the loop. Only orphaned or
+            // superseded attempts (see remove_prior_attempt) are cleaned up.
             let baseline_green = task.baseline_check_green.unwrap_or(false);
             if final_green {
-                store.complete_done(&task.id, STATUS_DONE, |t| t.final_check_green = Some(true))?;
-                info!("task {} done", task.id);
+                if store
+                    .complete_done(&task.id, STATUS_DONE, |t| t.final_check_green = Some(true))?
+                {
+                    info!("task {} done", task.id);
+                } else {
+                    warn!(
+                        "fix: task {} absent at completion (requeued/taken)",
+                        task.id
+                    );
+                }
             } else if !baseline_green {
                 warn!(
                     "task {}: final check red but baseline was already red -> done_red_baseline",
                     task.id
                 );
-                store.complete_done(&task.id, STATUS_DONE_RED_BASELINE, |t| {
+                if !store.complete_done(&task.id, STATUS_DONE_RED_BASELINE, |t| {
                     t.final_check_green = Some(false)
-                })?;
+                })? {
+                    warn!(
+                        "fix: task {} absent at completion (requeued/taken)",
+                        task.id
+                    );
+                }
             } else {
                 store.fail_task(
                     &task.id,
@@ -412,14 +553,22 @@ fn run_fix_stage(
                 )?;
             }
         }
-        StageResult::Block { reason } => store.block_task(&task.id, &reason)?,
-        StageResult::Fail { reason } => store.fail_task(&task.id, &reason)?,
+        StageResult::Block { reason } => {
+            let _ = store.block_task(&task.id, &reason)?;
+        }
+        StageResult::Fail { reason } => {
+            let _ = store.fail_task(&task.id, &reason)?;
+        }
     }
     Ok(())
 }
 
 /// Run a stage's agent, falling back to deepseek when the primary is blocked by
-/// a usage limit / timeout.
+/// a usage limit / timeout. `reset_worktrees` are the side-effecting worktrees
+/// to restore to a clean state before a fallback re-run, so the primary's
+/// partial changes are not double-applied; pass an empty slice for read-only
+/// stages (review).
+#[allow(clippy::too_many_arguments)]
 fn run_stage_with_fallback(
     engine: &str,
     opts: &LoopOpts,
@@ -428,16 +577,22 @@ fn run_stage_with_fallback(
     run_dir: &Path,
     num: &str,
     stage: &str,
+    reset_worktrees: &[PathBuf],
 ) -> StageResult {
-    let log = format!("{num}-{}-{stage}.log", Workspace::sanitize_repo(engine));
+    let log = stage_log_name(num, engine, stage);
     let (status, reason) = run_one_agent(engine, engine, prompt, cwd, run_dir, &log, opts.timeout);
     match decide_stage(status, opts.fallback_enabled, opts.deepseek_cmd.is_some()) {
         StageDecision::Ok => StageResult::Ok {
             label: engine.to_string(),
         },
         StageDecision::Fallback => {
+            // Discard any partial changes the blocked primary left behind so the
+            // fallback agent re-runs against a clean worktree (no double-apply).
+            for wt in reset_worktrees {
+                reset_worktree(wt);
+            }
             let deepseek = opts.deepseek_cmd.as_deref().unwrap_or("");
-            let log = format!("{num}-deepseek-{stage}-fallback.log");
+            let log = stage_log_name(num, "deepseek", stage);
             let (st2, reason2) = run_one_agent(
                 deepseek,
                 "deepseek",
@@ -539,6 +694,104 @@ pub(crate) fn run_gate(
     Ok((all_green, all_fails))
 }
 
+/// Best-effort restore of a worktree to its baseline before a fallback re-run:
+/// discard tracked modifications (`git checkout -- .`) and remove untracked
+/// files, but keep the `dev/` wrapper scripts the loop wrote (the fallback agent
+/// still needs them). Failures are logged, never fatal — the fallback proceeds.
+fn reset_worktree(worktree: &Path) {
+    let git = |args: &[&str], what: &str| match Command::new("git")
+        .current_dir(worktree)
+        .args(args)
+        .output()
+    {
+        Ok(out) if !out.status.success() => warn!(
+            "reset_worktree {what} {:?} failed: {}",
+            worktree,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ),
+        Err(e) => warn!("reset_worktree {what} {:?} failed: {e}", worktree),
+        _ => {}
+    };
+    // Discard tracked modifications, then untracked files — keeping the loop's
+    // own `dev/` wrappers so the fallback agent can still run the check.
+    git(&["checkout", "--", "."], "checkout");
+    git(&["clean", "-fd", "-e", "dev"], "clean");
+}
+
+/// Tear down a task's previous, superseded implement attempt: its per-repo
+/// worktrees under `.agent-loop/runs/<prior_run_id>/` and the branches it
+/// created. Best-effort; a repo that no longer resolves is skipped with a warn.
+/// NOTE: only abandoned attempts reach here — a SUCCESSFUL implement worktree is
+/// the user's reviewable deliverable and is never removed.
+fn remove_prior_attempt(
+    workspace: &Workspace,
+    workspace_dir: &Path,
+    task: &Task,
+    prior_run_id: &str,
+) {
+    let prior_run_dir = workspace_dir
+        .join(".agent-loop")
+        .join("runs")
+        .join(prior_run_id);
+    for repo in &task.repos {
+        let sanitized = Workspace::sanitize_repo(repo);
+        let worktree = prior_run_dir.join(&sanitized);
+        let branch = format!("agent-loop/{prior_run_id}-{sanitized}");
+        match resolve_repo_within(&workspace.root, repo) {
+            Ok(repo_path) => {
+                let _ = remove_worktree(&repo_path, &worktree, Some(&branch));
+            }
+            Err(e) => warn!(
+                "skipping cleanup of prior worktree for repo '{}': {e:#}",
+                repo
+            ),
+        }
+    }
+}
+
+/// Roll back worktrees already created for `repos` (with their `(sanitized,
+/// path)` pairs and `branches`, indexed identically) when a later repo's
+/// `create_worktree` fails, so a partial multi-repo setup doesn't leak.
+/// Best-effort.
+fn rollback_created_worktrees(
+    workspace: &Workspace,
+    repos: &[String],
+    repo_worktrees: &[(String, PathBuf)],
+    branches: &[String],
+) {
+    for (idx, repo) in repos.iter().enumerate() {
+        let Some((_, worktree)) = repo_worktrees.get(idx) else {
+            continue;
+        };
+        let branch = branches.get(idx).map(|s| s.as_str());
+        match resolve_repo_within(&workspace.root, repo) {
+            Ok(repo_path) => {
+                let _ = remove_worktree(&repo_path, worktree, branch);
+            }
+            Err(e) => warn!("skipping rollback of worktree for repo '{}': {e:#}", repo),
+        }
+    }
+}
+
+/// Whether this worker's lease was taken over by someone else mid-stage. A
+/// stage can outlive its lease: it expired, `reset_stale_leases` reverted the
+/// task, and another worker re-claimed it under a fresh lease. Writing the
+/// terminal result then would clobber that concurrent attempt. We detect this
+/// only when the task still carries a *different* lease_owner than the one we
+/// claimed under; an unleased claim (lease_owner == None, e.g. direct calls) or
+/// a matching owner is treated as still ours. A task already gone from the queue
+/// (completed elsewhere) also counts as stolen so the caller skips gracefully.
+fn lease_stolen(store: &QueueStore, task: &Task) -> Result<bool> {
+    let Some(ours) = task.lease_owner.as_deref() else {
+        return Ok(false);
+    };
+    let tasks = store.load_tasks()?;
+    match tasks.iter().find(|t| t.id == task.id) {
+        Some(current) => Ok(current.lease_owner.as_deref() != Some(ours)),
+        None => Ok(true),
+    }
+}
+
 fn worktrees_changed(workspace: &Workspace, worktrees: &[PathBuf]) -> Result<bool> {
     for wt in worktrees {
         if workspace.has_agent_changes(wt)? {
@@ -625,6 +878,12 @@ mod tests {
 
     fn failing_agent() -> String {
         "sh -c 'printf boom; exit 2' --".to_string()
+    }
+
+    /// Exits 0 like a completed run but touches nothing in the worktree — used to
+    /// exercise the real-work gate (an exit-0 no-op must not complete as done).
+    fn noop_agent() -> String {
+        "sh -c 'printf \"{\\\"type\\\":\\\"item.completed\\\"}\\n\"' --".to_string()
     }
 
     fn install_fake_git(temp: &crate::test_utils::TempDir) -> crate::test_utils::EnvVarGuard {
@@ -738,6 +997,7 @@ exit 1
             temp.path(),
             "01",
             "implement",
+            &[],
         ) {
             StageResult::Ok { label } => assert_eq!(label, "deepseek"),
             _ => panic!("usage-limited primary should fall back successfully"),
@@ -757,6 +1017,7 @@ exit 1
             temp.path(),
             "02",
             "review",
+            &[],
         ) {
             StageResult::Block { reason } => assert!(reason.contains("usage-limit")),
             _ => panic!("usage-limited primary without fallback should block"),
@@ -770,6 +1031,7 @@ exit 1
             temp.path(),
             "03",
             "fix",
+            &[],
         ) {
             StageResult::Fail { reason } => assert!(reason.contains("exited with code")),
             _ => panic!("ordinary nonzero exit should fail"),
@@ -892,6 +1154,9 @@ exit 1
     fn fix_stage_completes_red_baseline_and_fails_green_baseline() {
         let _env_lock = env_lock();
         let temp = temp_dir("agent-loop-implement-fix");
+        // The fix stage now gates completion on a detectable worktree change, so
+        // the fake git must answer `status --porcelain` for these worktrees.
+        let _path_guard = install_fake_git(&temp);
         let store = QueueStore::new(temp.path()).unwrap();
         let workspace = Workspace::new(temp.path().to_path_buf());
         let mut red_task = task("red", STATUS_FIXING);
@@ -948,5 +1213,135 @@ exit 1
                 .unwrap()
                 .contains("final check failed")
         );
+    }
+
+    #[test]
+    fn fix_stage_no_op_is_failed_not_done() {
+        let _env_lock = env_lock();
+        let temp = temp_dir("agent-loop-implement-fix-noop");
+        let _path_guard = install_fake_git(&temp);
+        let store = QueueStore::new(temp.path()).unwrap();
+        let workspace = Workspace::new(temp.path().to_path_buf());
+        let mut t = task("noop", STATUS_FIXING);
+        t.run_id = Some("run-noop".to_string());
+        t.repos = vec!["repo".to_string()];
+        t.reviewer = Some("reviewer".to_string());
+        t.baseline_check_green = Some(false);
+        write_queue_tasks(temp.path(), &[t.clone()]).unwrap();
+        std::fs::create_dir_all(temp.join(".agent-loop/runs/run-noop/repo")).unwrap();
+
+        // An exit-0 agent that changes nothing must NOT complete as done, even on
+        // a red baseline — there is no reviewable deliverable.
+        run_fix_stage(
+            &store,
+            &noop_agent(),
+            &t,
+            &workspace,
+            "test -f missing",
+            CheckScope::EachRepo,
+            &opts(None),
+            temp.path(),
+        )
+        .unwrap();
+
+        assert!(store.load_done().unwrap().is_empty());
+        let tasks = store.load_tasks().unwrap();
+        let failed = tasks.iter().find(|t| t.id == "noop").unwrap();
+        assert_eq!(failed.status, STATUS_FAILED);
+        assert!(failed.failure.as_deref().unwrap().contains("no changes"));
+    }
+
+    #[test]
+    fn stage_log_name_matches_primary_and_fallback_filenames() {
+        // Primary engine logs are sanitized; the deepseek fallback has its own
+        // suffixed name. The fix stage must reconstruct the right one.
+        assert_eq!(
+            stage_log_name("03", "codex", "review"),
+            "03-codex-review.log"
+        );
+        assert_eq!(
+            stage_log_name("03", "deepseek", "review"),
+            "03-deepseek-review-fallback.log"
+        );
+        assert_eq!(
+            stage_log_name("01", "claude code", "implement"),
+            "01-claude-code-implement.log"
+        );
+    }
+
+    #[test]
+    fn lease_stolen_detects_takeover_and_absence() {
+        let _env_lock = env_lock();
+        let temp = temp_dir("agent-loop-implement-lease");
+        let store = QueueStore::new(temp.path()).unwrap();
+        let mut ours = task("t", STATUS_FIXING);
+        ours.lease_owner = Some("worker-a".to_string());
+        write_queue_tasks(temp.path(), &[ours.clone()]).unwrap();
+
+        // Same owner present -> still ours.
+        assert!(!lease_stolen(&store, &ours).unwrap());
+
+        // Unleased claim (None owner) is never considered stolen.
+        let mut unleased = ours.clone();
+        unleased.lease_owner = None;
+        assert!(!lease_stolen(&store, &unleased).unwrap());
+
+        // A different current owner -> stolen.
+        let mut taken = ours.clone();
+        taken.lease_owner = Some("worker-b".to_string());
+        write_queue_tasks(temp.path(), &[taken]).unwrap();
+        assert!(lease_stolen(&store, &ours).unwrap());
+
+        // Task gone from the queue (completed elsewhere) -> stolen.
+        write_queue_tasks(temp.path(), &[]).unwrap();
+        assert!(lease_stolen(&store, &ours).unwrap());
+    }
+
+    #[test]
+    fn implement_stage_removes_superseded_prior_attempt() {
+        let _env_lock = env_lock();
+        let temp = temp_dir("agent-loop-implement-prior");
+        let _path_guard = install_fake_git(&temp);
+        std::fs::create_dir_all(temp.join("repo")).unwrap();
+        let store = QueueStore::new(temp.path()).unwrap();
+        let workspace = Workspace::new(temp.path().to_path_buf());
+        let container = Container::new("container");
+
+        // Seed a prior, superseded attempt: a worktree dir + recorded run_id.
+        let prior_wt = temp.join(".agent-loop/runs/run-old/repo");
+        std::fs::create_dir_all(&prior_wt).unwrap();
+        std::fs::write(prior_wt.join("tracked.txt"), "old\n").unwrap();
+
+        let mut t = task("re-run", STATUS_IMPLEMENTING);
+        t.repos = vec!["repo".to_string()];
+        t.run_id = Some("run-old".to_string());
+        t.branches = vec!["agent-loop/run-old-repo".to_string()];
+        t.lease_owner = Some("worker-a".to_string());
+        t.lease_until = Some(now_epoch() + 60);
+        write_queue_tasks(temp.path(), &[t.clone()]).unwrap();
+
+        run_implement_stage(
+            &store,
+            &success_agent(),
+            &t,
+            &workspace,
+            &container,
+            "test -f tracked.txt",
+            CheckScope::EachRepo,
+            &opts(None),
+            temp.path(),
+        )
+        .unwrap();
+
+        // A fresh run_id replaced the prior one; the task progressed past
+        // implement (the fake git reports the agent's change).
+        let updated = store
+            .load_tasks()
+            .unwrap()
+            .into_iter()
+            .find(|x| x.id == "re-run")
+            .unwrap();
+        assert_ne!(updated.run_id.as_deref(), Some("run-old"));
+        assert_eq!(updated.status, STATUS_NEEDS_REVIEW);
     }
 }

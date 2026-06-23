@@ -4,10 +4,25 @@ use serde_json::Value;
 use std::io::{IsTerminal, Read};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::OnceLock;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
-use tracing::info;
+use tracing::{info, warn};
+
+/// Hard cap on captured stdout/stderr (each) so a runaway agent can't exhaust
+/// memory. Beyond this we keep the first `OUTPUT_CAP` bytes and drop the rest
+/// (still draining the pipe so the child never blocks on a full buffer).
+const OUTPUT_CAP: usize = 8 * 1024 * 1024;
+
+/// Marker appended when a stream exceeded `OUTPUT_CAP` and was truncated.
+const TRUNCATION_MARKER: &str = "\n[...output truncated: exceeded capture limit...]\n";
+
+/// How long to wait for a reader thread to finish after the child has exited
+/// before giving up on it. If a grandchild escaped the killed process group and
+/// is still holding the pipe open, blocking on the join forever would wedge the
+/// worker, so we bound it and accept a possibly-partial capture.
+const READER_JOIN_TIMEOUT: Duration = Duration::from_secs(10);
 
 // Env vars that force Claude onto an external API key. We strip them so the
 // local Claude Code OAuth/subscription login is used instead (zsh startup on
@@ -187,56 +202,164 @@ impl AgentExecutor {
     }
 }
 
+/// Owns the spawned child so that EVERY exit path (including early `?` errors)
+/// kills its process group and reaps it. Without this, an error from `try_wait`
+/// would drop the `Child` without reaping, leaving a zombie and an orphaned
+/// process tree, and would skip joining the reader threads.
+struct ChildGuard {
+    child: Child,
+    pid: i32,
+    reaped: bool,
+}
+
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        let pid = child.id() as i32;
+        Self {
+            child,
+            pid,
+            reaped: false,
+        }
+    }
+
+    /// SIGKILL the whole process group, then the child directly as a fallback,
+    /// and reap it so no zombie remains. Idempotent.
+    fn kill_group_and_reap(&mut self) {
+        if self.reaped {
+            return;
+        }
+        // Kill the process group (negative pid). The immediate child is the
+        // group leader via `setsid` in `pre_exec`, so this reaches the shell,
+        // the agent, and the agent's children in one shot. Under the macOS
+        // `script` (PTY) path the leader is `script` itself; `script` does not
+        // start a new session for its child, so the agent stays in `script`'s
+        // group and is covered here. We also signal the leader pid directly as
+        // belt-and-suspenders in case the group send raced the child's setsid.
+        unsafe {
+            libc::kill(-self.pid, libc::SIGKILL);
+            libc::kill(self.pid, libc::SIGKILL);
+        }
+        let _ = self.child.wait();
+        self.reaped = true;
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        self.kill_group_and_reap();
+    }
+}
+
+/// Drain a pipe into a byte buffer, but cap the retained bytes at `OUTPUT_CAP`.
+/// Once the cap is hit we keep reading (so the child never blocks on a full pipe
+/// buffer) but discard the overflow, recording that truncation occurred.
+fn read_capped<R: Read>(mut reader: R) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 64 * 1024];
+    let mut truncated = false;
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if buf.len() < OUTPUT_CAP {
+                    let room = OUTPUT_CAP - buf.len();
+                    buf.extend_from_slice(&chunk[..n.min(room)]);
+                    if n > room {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    if truncated {
+        buf.extend_from_slice(TRUNCATION_MARKER.as_bytes());
+    }
+    buf
+}
+
+/// Join a reader thread, but give up after `READER_JOIN_TIMEOUT` so a grandchild
+/// that escaped the killed process group (and is still holding the pipe open)
+/// cannot wedge the worker forever. On timeout we return an empty capture and
+/// detach the thread.
+fn join_reader(rx: &mpsc::Receiver<Vec<u8>>) -> Vec<u8> {
+    match rx.recv_timeout(READER_JOIN_TIMEOUT) {
+        Ok(buf) => buf,
+        Err(_) => {
+            warn!("agent output reader did not finish within join timeout; capture may be partial");
+            Vec::new()
+        }
+    }
+}
+
 /// Spawn the command, drain its pipes, and wait — killing the whole process
 /// group if `timeout` elapses (SIGTERM, then SIGKILL after a 5s grace).
 fn spawn_and_wait(mut cmd: Command, timeout: Option<Duration>, engine: &str) -> Result<AgentRun> {
-    let mut child = cmd
+    let child = cmd
         .spawn()
         .with_context(|| format!("Failed to execute agent engine: {engine}"))?;
-    let pid = child.id() as i32;
+    let mut guard = ChildGuard::new(child);
+    let pid = guard.pid;
 
-    let mut stdout = child.stdout.take().expect("piped stdout");
-    let mut stderr = child.stderr.take().expect("piped stderr");
-    let out_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stdout.read_to_end(&mut buf);
-        buf
+    let stdout = guard.child.stdout.take().expect("piped stdout");
+    let stderr = guard.child.stderr.take().expect("piped stderr");
+    // Reader threads send their (capped) capture over a channel so the wait loop
+    // can bound the join with a timeout instead of blocking forever.
+    let (out_tx, out_rx) = mpsc::channel();
+    let (err_tx, err_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = out_tx.send(read_capped(stdout));
     });
-    let err_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stderr.read_to_end(&mut buf);
-        buf
+    std::thread::spawn(move || {
+        let _ = err_tx.send(read_capped(stderr));
     });
 
     let start = Instant::now();
     let mut timed_out = false;
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
-        }
-        if let Some(limit) = timeout
-            && start.elapsed() >= limit
-        {
-            // SIGTERM the group, grace, then SIGKILL.
-            unsafe { libc::kill(-pid, libc::SIGTERM) };
-            let grace = Instant::now();
-            while grace.elapsed() < Duration::from_secs(5) {
-                if child.try_wait()?.is_some() {
-                    break;
+    // Run the wait loop in a closure so any `?` propagates through the guard's
+    // Drop (kill + reap), keeping every error path clean.
+    let wait_result: Result<Option<i32>> = (|| {
+        loop {
+            if let Some(status) = guard.child.try_wait()? {
+                // `try_wait` reaped the child; record it so Drop neither waits
+                // again nor signals a possibly-reused pid/group.
+                guard.reaped = true;
+                return Ok(status.code());
+            }
+            if let Some(limit) = timeout
+                && start.elapsed() >= limit
+            {
+                // SIGTERM the group, grace, then SIGKILL.
+                unsafe { libc::kill(-pid, libc::SIGTERM) };
+                let grace = Instant::now();
+                while grace.elapsed() < Duration::from_secs(5) {
+                    if guard.child.try_wait()?.is_some() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
                 }
-                std::thread::sleep(Duration::from_millis(100));
+                if guard.child.try_wait()?.is_none() {
+                    unsafe {
+                        libc::kill(-pid, libc::SIGKILL);
+                        // Fallback: also kill the leader directly.
+                        libc::kill(pid, libc::SIGKILL);
+                    }
+                }
+                timed_out = true;
+                let status = guard.child.wait()?;
+                guard.reaped = true;
+                return Ok(status.code());
             }
-            if child.try_wait()?.is_none() {
-                unsafe { libc::kill(-pid, libc::SIGKILL) };
-            }
-            timed_out = true;
-            break child.wait()?;
+            std::thread::sleep(Duration::from_millis(100));
         }
-        std::thread::sleep(Duration::from_millis(100));
-    };
+    })();
+    let code = wait_result?;
 
-    let out = out_handle.join().unwrap_or_default();
-    let err = err_handle.join().unwrap_or_default();
+    let out = join_reader(&out_rx);
+    let err = join_reader(&err_rx);
     let mut combined = String::from_utf8_lossy(&out).into_owned();
     let stderr_text = String::from_utf8_lossy(&err);
     if !stderr_text.is_empty() {
@@ -246,7 +369,7 @@ fn spawn_and_wait(mut cmd: Command, timeout: Option<Duration>, engine: &str) -> 
 
     Ok(AgentRun {
         output: combined,
-        code: status.code(),
+        code,
         timed_out,
     })
 }
@@ -273,6 +396,21 @@ fn iter_json_events(output: &str) -> Vec<Value> {
     events
 }
 
+/// Scan the raw output and the parsed events for a usage-limit/auth/billing
+/// signature WITHOUT building one large `output + every event re-serialized`
+/// buffer. We match the raw output once, then each event's serialized form in
+/// turn, short-circuiting on the first hit. This preserves the original
+/// behavior (events are re-serialized so signatures buried in JSON string values
+/// stripped of ANSI on their source line are still seen) while avoiding the
+/// clone + per-event concatenation amplification.
+fn matches_usage_limit(output: &str, events: &[Value]) -> bool {
+    let re = usage_limit_re();
+    if re.is_match(output) {
+        return true;
+    }
+    events.iter().any(|event| re.is_match(&event.to_string()))
+}
+
 /// Classify an agent run from its output and exit code rather than trusting the
 /// exit code alone. Ported from the Python loop's `classify_agent_result`.
 pub fn classify_agent_result(engine: &str, run: &AgentRun) -> Classification {
@@ -284,11 +422,6 @@ pub fn classify_agent_result(engine: &str, run: &AgentRun) -> Classification {
     }
 
     let events = iter_json_events(&run.output);
-    let mut combined = run.output.clone();
-    for event in &events {
-        combined.push('\n');
-        combined.push_str(&event.to_string());
-    }
 
     if engine == "codex" {
         let codex_failure_event = events.iter().any(|e| {
@@ -297,7 +430,7 @@ pub fn classify_agent_result(engine: &str, run: &AgentRun) -> Classification {
                 Some("turn.failed") | Some("error")
             )
         });
-        if codex_failure_event && usage_limit_re().is_match(&combined) {
+        if codex_failure_event && matches_usage_limit(&run.output, &events) {
             return Classification {
                 status: AgentStatus::UsageLimit,
                 reason: "codex output matched usage-limit/auth/billing signature".into(),
@@ -318,7 +451,7 @@ pub fn classify_agent_result(engine: &str, run: &AgentRun) -> Classification {
         };
     }
 
-    if engine == "codex" && usage_limit_re().is_match(&combined) {
+    if engine == "codex" && matches_usage_limit(&run.output, &events) {
         return Classification {
             status: AgentStatus::UsageLimit,
             reason: "codex output matched usage-limit/auth/billing signature".into(),
@@ -338,7 +471,7 @@ pub fn classify_agent_result(engine: &str, run: &AgentRun) -> Classification {
                 };
             }
         }
-        if usage_limit_re().is_match(&combined) {
+        if matches_usage_limit(&run.output, &events) {
             return Classification {
                 status: AgentStatus::UsageLimit,
                 reason: "claude output matched usage-limit/auth/billing signature".into(),
@@ -346,7 +479,7 @@ pub fn classify_agent_result(engine: &str, run: &AgentRun) -> Classification {
         }
     }
 
-    if usage_limit_re().is_match(&combined) {
+    if matches_usage_limit(&run.output, &events) {
         return Classification {
             status: AgentStatus::UsageLimit,
             reason: "agent output matched usage-limit/auth/billing signature".into(),
@@ -540,5 +673,39 @@ mod tests {
         assert!(!r.timed_out);
         assert_eq!(r.code, Some(0));
         assert!(r.output.contains("OUTPUT"), "got: {:?}", r.output);
+    }
+
+    #[test]
+    fn read_capped_keeps_small_output_verbatim_without_marker() {
+        let data = b"hello world";
+        let out = read_capped(&data[..]);
+        assert_eq!(out, data);
+        assert!(!String::from_utf8_lossy(&out).contains("truncated"));
+    }
+
+    #[test]
+    fn read_capped_truncates_oversized_output_with_marker() {
+        // One byte over the cap: retained bytes are capped and the marker is set.
+        let big = vec![b'a'; OUTPUT_CAP + 1024];
+        let out = read_capped(&big[..]);
+        assert_eq!(&out[..OUTPUT_CAP], &big[..OUTPUT_CAP]);
+        assert!(
+            String::from_utf8_lossy(&out).contains("output truncated"),
+            "expected truncation marker"
+        );
+        // Retained payload is the cap, plus the (short) marker — never the whole input.
+        assert!(out.len() < big.len());
+        assert_eq!(out.len(), OUTPUT_CAP + TRUNCATION_MARKER.len());
+    }
+
+    #[test]
+    fn matches_usage_limit_scans_raw_output_and_events() {
+        // Hit in raw output.
+        assert!(matches_usage_limit("rate limit reached", &[]));
+        // No hit anywhere.
+        assert!(!matches_usage_limit("all good", &[]));
+        // Hit only inside a re-serialized event (source line could carry ANSI).
+        let events = iter_json_events(r#"{"type":"error","message":"quota exceeded"}"#);
+        assert!(matches_usage_limit("clean prose", &events));
     }
 }
